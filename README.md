@@ -1,6 +1,6 @@
 # keyfinder-rs
 
-A command-line tool that mirrors libkeyfinder's musical key detection pipeline, implemented in Rust.
+A command-line tool that mirrors libkeyfinder's key detection algorithms, implemented in Rust.
 
 ## Usage
 
