@@ -106,35 +106,32 @@ fn print_table(results: &[(PathBuf, Result<KeyDetection>)]) {
         name_width = name_width.max(path.display().to_string().len());
     }
     println!(
-        "{:<width$}  {:<6}  {:<6}  {:<6}  {:<10}  {}",
+        "{:<width$}  {:<6}  {:<6}  {:<6}  {:<10}  Status",
         "File",
         "Tag",
         "Key",
         "Mode",
         "Confidence",
-        "Status",
         width = name_width
     );
     for (path, result) in results {
         match result {
             Ok(detection) => println!(
-                "{:<width$}  {:<6}  {:<6}  {:<6}  {:<10.4}  {}",
+                "{:<width$}  {:<6}  {:<6}  {:<6}  {:<10.4}  ok",
                 path.display(),
                 detection.key.tag(),
                 detection.key.label(),
                 detection.key.mode().as_str(),
                 detection.confidence,
-                "ok",
                 width = name_width
             ),
             Err(_err) => println!(
-                "{:<width$}  {:<6}  {:<6}  {:<6}  {:<10}  {}",
+                "{:<width$}  {:<6}  {:<6}  {:<6}  {:<10}  failed",
                 path.display(),
                 "--",
                 "--",
                 "--",
                 "--",
-                "failed",
                 width = name_width
             ),
         }
@@ -344,13 +341,13 @@ fn run_progress_logger(rx: mpsc::Receiver<ProgressMessage>) {
                 processed,
                 total_samples,
             } => {
-                if let Some(printer) = states.get_mut(&label) {
-                    if let Some(msg) = printer.line_for(ProgressUpdate {
+                if let Some(printer) = states.get_mut(&label)
+                    && let Some(msg) = printer.line_for(ProgressUpdate {
                         processed_samples: processed,
                         total_samples,
-                    }) {
-                        display.set_status(&label, Some(msg));
-                    }
+                    })
+                {
+                    display.set_status(&label, Some(msg));
                 }
             }
             ProgressMessage::Finish { label } => {
@@ -486,7 +483,7 @@ impl ProgressDisplay {
 
     fn teardown(&mut self) {
         if self.rendered_lines > 0 {
-            eprint!("\n");
+            eprintln!();
             let _ = io::stderr().flush();
             self.rendered_lines = 0;
         }

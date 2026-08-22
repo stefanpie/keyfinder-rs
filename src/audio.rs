@@ -4,13 +4,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use symphonia::{
     core::{
-        audio::SampleBuffer,
-        codecs::{Decoder, DecoderOptions},
+        codecs::audio::{AudioDecoder, AudioDecoderOptions},
         errors::Error as SymphoniaError,
-        formats::{FormatOptions, FormatReader},
+        formats::probe::Hint,
+        formats::{FormatOptions, FormatReader, TrackType},
         io::MediaSourceStream,
         meta::MetadataOptions,
-        probe::Hint,
     },
     default::{get_codecs, get_probe},
 };
@@ -18,7 +17,7 @@ use symphonia::{
 /// Streaming audio decoder that yields monophonic sample blocks.
 pub struct AudioStream {
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
+    decoder: Box<dyn AudioDecoder>,
     pub source: PathBuf,
     track_id: u32,
     sample_rate: u32,
@@ -38,32 +37,38 @@ impl AudioStream {
             hint.with_extension(ext);
         }
 
-        let probed = get_probe()
-            .format(
+        let format = get_probe()
+            .probe(
                 &hint,
                 mss,
-                &FormatOptions::default(),
-                &MetadataOptions::default(),
+                FormatOptions::default(),
+                MetadataOptions::default(),
             )
             .context("failed to probe audio container")?;
 
-        let format = probed.format;
-        let (track_id, codec_params) = {
+        let (track_id, codec_params, total_samples) = {
             let track = format
-                .default_track()
+                .default_track(TrackType::Audio)
                 .ok_or_else(|| anyhow!("no primary audio track found"))?;
-            (track.id, track.codec_params.clone())
+            let codec_params = track
+                .codec_params
+                .as_ref()
+                .and_then(|params| params.audio())
+                .ok_or_else(|| anyhow!("primary track has no audio codec parameters"))?
+                .clone();
+            (track.id, codec_params, track.num_frames)
         };
         let sample_rate = codec_params
             .sample_rate
             .ok_or_else(|| anyhow!("missing track sample rate"))?;
         let channels = codec_params
             .channels
+            .as_ref()
             .ok_or_else(|| anyhow!("missing channel layout"))?
             .count();
 
         let decoder = get_codecs()
-            .make(&codec_params, &DecoderOptions::default())
+            .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
             .context("failed to create decoder")?;
 
         Ok(AudioStream {
@@ -73,7 +78,7 @@ impl AudioStream {
             track_id,
             sample_rate,
             channels,
-            total_samples: codec_params.n_frames,
+            total_samples,
         })
     }
 
@@ -93,8 +98,8 @@ impl AudioStream {
     pub fn next_mono_block(&mut self) -> Result<Option<Vec<f64>>> {
         loop {
             match self.format.next_packet() {
-                Ok(packet) => {
-                    if packet.track_id() != self.track_id {
+                Ok(Some(packet)) => {
+                    if packet.track_id != self.track_id {
                         continue;
                     }
 
@@ -112,10 +117,9 @@ impl AudioStream {
                         Err(err) => return Err(err).context("failed decoding audio frame"),
                     };
 
-                    let mut buf =
-                        SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-                    buf.copy_interleaved_ref(decoded);
-                    let mono = samples_to_mono(buf.samples(), self.channels);
+                    let mut samples = vec![0.0_f32; decoded.samples_interleaved()];
+                    decoded.copy_to_slice_interleaved(&mut samples);
+                    let mono = samples_to_mono(&samples, self.channels);
 
                     if mono.is_empty() {
                         continue;
@@ -123,6 +127,7 @@ impl AudioStream {
 
                     return Ok(Some(mono));
                 }
+                Ok(None) => return Ok(None),
                 Err(SymphoniaError::IoError(err))
                     if err.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
@@ -148,3 +153,7 @@ fn samples_to_mono(samples: &[f32], channels: usize) -> Vec<f64> {
     }
     mono
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/audio.rs"]
+mod tests;

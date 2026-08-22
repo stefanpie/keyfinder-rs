@@ -20,6 +20,8 @@ const HOP_SIZE: usize = FFT_FRAME_SIZE / 4;
 const LPF_ORDER: usize = 160;
 const LPF_FFT_SIZE: usize = 2048;
 const DIRECT_SK_STRETCH: f64 = 0.8;
+/// Mixxx feeds libkeyfinder 4096 decoded audio frames per analyzer call.
+const MIXXX_ANALYSIS_FRAMES_PER_CHUNK: usize = 4096;
 
 const FREQUENCIES: [f64; BANDS] = [
     32.7031956625748,
@@ -97,42 +99,42 @@ const FREQUENCIES: [f64; BANDS] = [
 ];
 
 const MAJOR_PROFILE: [f64; SEMITONES] = [
-    7.23900502618145225142,
-    3.50351166725158691406,
-    3.58445177536649417505,
-    2.84511816478676315967,
-    5.81898892118549859731,
-    4.55865057415321039969,
-    2.44778850545506543313,
-    6.99473192146829525484,
-    3.39106613673504853068,
-    4.55614256655143456953,
-    4.07392666663523606019,
-    4.45932757378886890365,
+    7.239_005_026_181_452,
+    3.503_511_667_251_587,
+    3.584_451_775_366_494,
+    2.845_118_164_786_763,
+    5.818_988_921_185_499,
+    4.558_650_574_153_21,
+    2.447_788_505_455_065_4,
+    6.994_731_921_468_295,
+    3.391_066_136_735_048_5,
+    4.556_142_566_551_435,
+    4.073_926_666_635_236,
+    4.459_327_573_788_869,
 ];
 
 const MINOR_PROFILE: [f64; SEMITONES] = [
-    7.00255045060284420089,
-    3.14360279015996679775,
-    4.35904319714962529275,
-    5.40418120718934069657,
-    3.67234420879306133756,
-    4.08971184917797891956,
-    3.90791435991553992579,
-    6.19960288562316463867,
-    3.63424625625277419871,
-    2.87241191079875557435,
-    5.35467999794542670600,
-    3.83242038595048351013,
+    7.002_550_450_602_844,
+    3.143_602_790_159_967,
+    4.359_043_197_149_625,
+    5.404_181_207_189_341,
+    3.672_344_208_793_061_3,
+    4.089_711_849_177_979,
+    3.907_914_359_915_54,
+    6.199_602_885_623_165,
+    3.634_246_256_252_774,
+    2.872_411_910_798_755_6,
+    5.354_679_997_945_427,
+    3.832_420_385_950_483_5,
 ];
 
 const OCTAVE_WEIGHTS: [f64; OCTAVES] = [
-    0.39997267549999998559,
-    0.55634425248300645173,
-    0.524966363451435436,
-    0.60847548384277727607,
-    0.59898115679999996974,
-    0.49072435317960994006,
+    0.399_972_675_5,
+    0.556_344_252_483_006_5,
+    0.524_966_363_451_435_4,
+    0.608_475_483_842_777_3,
+    0.598_981_156_8,
+    0.490_724_353_179_609_94,
 ];
 
 static TONE_PROFILE_MAJOR: Lazy<Vec<f64>> = Lazy::new(|| build_tone_profile(&MAJOR_PROFILE));
@@ -276,7 +278,7 @@ impl Key {
             Key::AbMajor,
             Key::AbMinor,
         ];
-        ORDER.get(index).copied().unwrap_or_else(|| Key::Silence)
+        ORDER.get(index).copied().unwrap_or(Key::Silence)
     }
 
     pub fn label(&self) -> &'static str {
@@ -364,6 +366,20 @@ impl KeyFinder {
         self.detect_stream_with_progress(stream, None)
     }
 
+    /// Detect the musical key of monophonic samples already decoded into memory.
+    ///
+    /// Keeping decoding outside the detector makes DSP behavior deterministic and
+    /// allows callers to test or reuse the analysis pipeline without an audio
+    /// container. `samples` must be ordered in time and use `sample_rate` Hz.
+    pub fn detect_samples(&self, samples: &[f64], sample_rate: u32) -> Result<KeyDetection> {
+        let mut workspace = Workspace::new(sample_rate)?;
+        let mut pending = Vec::new();
+        self.consume_mixxx_sized_chunks(&mut workspace, &mut pending, samples)?;
+        self.flush_analysis_chunk(&mut workspace, &mut pending)?;
+        self.final_chromagram(&mut workspace)?;
+        self.detection_from_workspace(&workspace)
+    }
+
     /// Detect the key while allowing optional progress callbacks.
     pub fn detect_stream_with_progress(
         &self,
@@ -373,10 +389,11 @@ impl KeyFinder {
         let mut workspace = Workspace::new(stream.sample_rate())?;
         let total_samples = stream.total_samples();
         let mut processed_samples = 0_u64;
+        let mut pending = Vec::new();
 
         while let Some(block) = stream.next_mono_block()? {
             processed_samples += block.len() as u64;
-            self.progressive_chromagram(&mut workspace, &block, false)?;
+            self.consume_mixxx_sized_chunks(&mut workspace, &mut pending, &block)?;
             notify_progress(
                 &mut progress,
                 ProgressUpdate {
@@ -386,10 +403,8 @@ impl KeyFinder {
             );
         }
 
+        self.flush_analysis_chunk(&mut workspace, &mut pending)?;
         self.final_chromagram(&mut workspace)?;
-        if workspace.chromagram.is_empty() {
-            bail!("chromagram extraction produced zero hops");
-        }
 
         notify_progress(
             &mut progress,
@@ -398,6 +413,48 @@ impl KeyFinder {
                 total_samples,
             },
         );
+
+        self.detection_from_workspace(&workspace)
+    }
+
+    fn consume_mixxx_sized_chunks(
+        &self,
+        workspace: &mut Workspace,
+        pending: &mut Vec<f64>,
+        samples: &[f64],
+    ) -> Result<()> {
+        pending.extend_from_slice(samples);
+        let complete_samples =
+            pending.len() / MIXXX_ANALYSIS_FRAMES_PER_CHUNK * MIXXX_ANALYSIS_FRAMES_PER_CHUNK;
+
+        for chunk in pending[..complete_samples]
+            .as_chunks::<MIXXX_ANALYSIS_FRAMES_PER_CHUNK>()
+            .0
+        {
+            self.progressive_chromagram(workspace, chunk, false)?;
+        }
+        if complete_samples > 0 {
+            pending.drain(..complete_samples);
+        }
+        Ok(())
+    }
+
+    fn flush_analysis_chunk(
+        &self,
+        workspace: &mut Workspace,
+        pending: &mut Vec<f64>,
+    ) -> Result<()> {
+        if !pending.is_empty() {
+            self.progressive_chromagram(workspace, pending, false)?;
+            pending.clear();
+        }
+        Ok(())
+    }
+
+    fn detection_from_workspace(&self, workspace: &Workspace) -> Result<KeyDetection> {
+        if workspace.chromagram.is_empty() {
+            bail!("chromagram extraction produced zero hops");
+        }
 
         let chroma_vector = collapse_chromagram(&workspace.chromagram);
         let classifier = KeyClassifier::new();
@@ -456,7 +513,7 @@ impl KeyFinder {
         }
 
         let sample_count = workspace.preprocessed_buffer.len();
-        let padded_hop_count = ((sample_count + HOP_SIZE - 1) / HOP_SIZE).max(1);
+        let padded_hop_count = sample_count.div_ceil(HOP_SIZE).max(1);
         let final_sample_length = FFT_FRAME_SIZE + (padded_hop_count - 1) * HOP_SIZE;
         if workspace.preprocessed_buffer.len() < final_sample_length {
             workspace
@@ -516,9 +573,9 @@ fn notify_progress(progress: &mut Option<&mut dyn FnMut(ProgressUpdate)>, update
 
 fn build_tone_profile(base: &[f64; SEMITONES]) -> Vec<f64> {
     let mut profile = Vec::with_capacity(BANDS);
-    for octave in 0..OCTAVES {
-        for semitone in 0..SEMITONES {
-            profile.push(OCTAVE_WEIGHTS[octave] * base[semitone]);
+    for octave_weight in OCTAVE_WEIGHTS {
+        for &semitone_weight in base {
+            profile.push(octave_weight * semitone_weight);
         }
     }
     profile
@@ -536,7 +593,7 @@ fn downsample(samples: &[f64], factor: usize) -> Vec<f64> {
     if factor <= 1 {
         return samples.to_vec();
     }
-    let mut output = Vec::with_capacity((samples.len() + factor - 1) / factor);
+    let mut output = Vec::with_capacity(samples.len().div_ceil(factor));
     let mut index = 0;
     while index < samples.len() {
         output.push(samples[index]);
@@ -595,7 +652,7 @@ impl LowPassFilter {
         corner_frequency: f64,
         fft_frame_size: usize,
     ) -> Result<Self> {
-        if order % 2 != 0 {
+        if !order.is_multiple_of(2) {
             bail!("low-pass filter order must be even");
         }
         if order > fft_frame_size / 4 {
@@ -616,7 +673,13 @@ impl LowPassFilter {
             let bin_freq = i as f64 / fft_frame_size as f64;
             let value = if bin_freq <= cutoff_point { tau } else { 0.0 };
             spectrum[i].re = value;
-            spectrum[fft_frame_size - i - 1].re = value;
+            if i > 0 {
+                // FFTW's complex-to-real transform receives only the positive
+                // half-spectrum and supplies this Hermitian mirror implicitly.
+                // rustfft consumes the complete complex spectrum, so construct
+                // the corresponding negative-frequency bin explicitly.
+                spectrum[fft_frame_size - i].re = value;
+            }
         }
 
         let mut planner = FftPlanner::<f64>::new();
@@ -647,14 +710,25 @@ impl LowPassFilter {
     fn apply(&self, samples: &[f64]) -> Vec<f64> {
         let mut output = vec![0.0_f64; samples.len()];
         let norm = 1.0 / self.gain;
-        for n in 0..samples.len() {
+        let delay = self.coefficients.len() / 2;
+
+        // Match libkeyfinder's centred FIR convolution. Each output sample is
+        // aligned with the middle coefficient and therefore uses `delay`
+        // samples of look-behind and look-ahead. Samples outside the block are
+        // zero padded, just as in the reference implementation.
+        for (output_index, output_sample) in output.iter_mut().enumerate() {
             let mut sum = 0.0;
-            for k in 0..self.coefficients.len() {
-                if n >= k {
-                    sum += self.coefficients[k] * samples[n - k];
+            for (coefficient_index, coefficient) in self.coefficients.iter().enumerate() {
+                let input_index =
+                    output_index as isize + coefficient_index as isize - delay as isize;
+                if let Some(sample) = usize::try_from(input_index)
+                    .ok()
+                    .and_then(|index| samples.get(index))
+                {
+                    sum += coefficient * sample;
                 }
             }
-            output[n] = sum * norm;
+            *output_sample = sum * norm;
         }
         output
     }
@@ -729,7 +803,7 @@ impl ChromaTransform {
 
     fn chroma_vector(&self, magnitudes: &[f64]) -> Vec<f64> {
         let mut chroma = vec![0.0_f64; BANDS];
-        for band in 0..BANDS {
+        for (band, chroma_band) in chroma.iter_mut().enumerate() {
             let offset = self.band_offsets[band];
             let kernel = &self.kernels[band];
             if kernel.is_empty() {
@@ -743,7 +817,7 @@ impl ChromaTransform {
                 }
                 sum += magnitudes[idx] * coefficient;
             }
-            chroma[band] = sum;
+            *chroma_band = sum;
         }
         chroma
     }
@@ -824,7 +898,7 @@ impl KeyClassifier {
         let minor =
             ToneProfile::new(&TONE_PROFILE_MINOR).expect("minor tone profile must be valid");
         let silence =
-            ToneProfile::new(&vec![0.0_f64; BANDS]).expect("silence tone profile must be valid");
+            ToneProfile::new(&[0.0_f64; BANDS]).expect("silence tone profile must be valid");
         Self {
             major,
             minor,
@@ -833,7 +907,7 @@ impl KeyClassifier {
     }
 
     fn classify(&self, chroma: &[f64]) -> Result<(Key, f64)> {
-        let mut scores = vec![0.0_f64; KEYS];
+        let mut scores = [0.0_f64; KEYS];
         for i in 0..SEMITONES {
             scores[i * 2] = self.major.cosine_similarity(chroma, i)?;
             scores[i * 2 + 1] = self.minor.cosine_similarity(chroma, i)?;
@@ -849,3 +923,7 @@ impl KeyClassifier {
         Ok((best_key, best_score))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/keyfinder_dsp.rs"]
+mod tests;
