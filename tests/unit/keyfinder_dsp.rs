@@ -23,7 +23,7 @@ fn downsample_keeps_every_nth_sample() {
 }
 
 #[test]
-fn mixxx_rechunking_is_independent_of_decoder_packet_sizes() {
+fn in_memory_analysis_matches_arbitrary_decoder_packet_sizes() {
     assert_eq!(MIXXX_ANALYSIS_FRAMES_PER_CHUNK, 4096);
 
     let sample_rate = 22_050;
@@ -36,27 +36,13 @@ fn mixxx_rechunking_is_independent_of_decoder_packet_sizes() {
         .collect();
     let finder = KeyFinder::new();
 
-    let mut whole_workspace = Workspace::new(sample_rate).unwrap();
-    let mut whole_pending = Vec::new();
-    finder
-        .consume_mixxx_sized_chunks(&mut whole_workspace, &mut whole_pending, &samples)
-        .unwrap();
-    finder
-        .flush_analysis_chunk(&mut whole_workspace, &mut whole_pending)
-        .unwrap();
-    finder.final_chromagram(&mut whole_workspace).unwrap();
-    let whole = finder.detection_from_workspace(&whole_workspace).unwrap();
-
+    let whole = finder.detect_samples(&samples, sample_rate).unwrap();
     let mut packeted_workspace = Workspace::new(sample_rate).unwrap();
-    let mut packeted_pending = Vec::new();
     for packet in samples.chunks(997) {
         finder
-            .consume_mixxx_sized_chunks(&mut packeted_workspace, &mut packeted_pending, packet)
+            .progressive_chromagram(&mut packeted_workspace, packet, false)
             .unwrap();
     }
-    finder
-        .flush_analysis_chunk(&mut packeted_workspace, &mut packeted_pending)
-        .unwrap();
     finder.final_chromagram(&mut packeted_workspace).unwrap();
     let packeted = finder
         .detection_from_workspace(&packeted_workspace)
@@ -187,19 +173,25 @@ fn chromagram_collapse_averages_hops() {
 fn classifier_detects_silence_and_basic_triads() {
     let classifier = KeyClassifier::new();
     let silence = vec![0.0; BANDS];
-    assert_eq!(classifier.classify(&silence).unwrap().0, Key::Silence);
+    assert!(
+        classifier
+            .rank(&silence)
+            .unwrap()
+            .iter()
+            .all(|x| x.1 == 0.0)
+    );
 
     let mut c_major = vec![0.0; BANDS];
     c_major[24] = 1.0; // C
     c_major[28] = 1.0; // E
     c_major[31] = 1.0; // G
-    assert_eq!(classifier.classify(&c_major).unwrap().0, Key::CMajor);
+    assert_eq!(classifier.rank(&c_major).unwrap()[0].0, Key::CMajor);
 
     let mut a_minor = vec![0.0; BANDS];
     a_minor[33] = 1.0; // A
     a_minor[36] = 1.0; // C
     a_minor[40] = 1.0; // E
-    assert_eq!(classifier.classify(&a_minor).unwrap().0, Key::AMinor);
+    assert_eq!(classifier.rank(&a_minor).unwrap()[0].0, Key::AMinor);
 }
 
 #[test]
@@ -221,4 +213,234 @@ fn tone_profile_validates_vector_sizes() {
 
     let profile = ToneProfile::new(&[1.0; BANDS]).unwrap();
     assert!(profile.cosine_similarity(&[0.0; BANDS - 1], 0).is_err());
+}
+
+#[test]
+fn streaming_matches_whole_recording_fir_and_decimation() {
+    let finder = KeyFinder::new();
+    for rate in [
+        8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 192000,
+    ] {
+        let input: Vec<_> = (0..15371)
+            .map(|i| 0.2 + sine_wave(i, 440.0, rate))
+            .collect();
+        let reference = Workspace::new(rate).unwrap();
+        let mut dc = input[0];
+        let ac: Vec<_> = input
+            .iter()
+            .map(|x| {
+                let y = x - dc;
+                dc += reference.dc_alpha * y;
+                y
+            })
+            .collect();
+        let expected = downsample(
+            &reference.plan.lpf.apply(&ac),
+            reference.plan.downsample_factor,
+        );
+        for size in [1, 79, 512, 4096, 8192, input.len()] {
+            let mut w = Workspace::new(rate).unwrap();
+            for chunk in input.chunks(size) {
+                finder.progressive_chromagram(&mut w, chunk, false).unwrap();
+            }
+            finder.progressive_chromagram(&mut w, &[], true).unwrap();
+            assert_eq!(w.channels[0].preprocessed_buffer.len(), expected.len());
+            for (actual, target) in w.channels[0].preprocessed_buffer.iter().zip(&expected) {
+                assert_abs_diff_eq!(actual, target, epsilon = 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn consistency_weights_disagreeing_sections_and_ignores_silence() {
+    let mut hops = vec![TONE_PROFILE_MAJOR.clone(); 8];
+    hops.extend(vec![TONE_PROFILE_MINOR.clone(); 8]);
+    hops.extend(vec![vec![0.0; BANDS]; 8]);
+    let classifier = KeyClassifier::new();
+    let winner = classifier.rank(&hops[0]).unwrap()[0].0;
+    let agreement = classifier.consistency(&hops, winner).unwrap();
+    assert!(agreement > 0.0 && agreement < 1.0);
+}
+
+#[test]
+fn stereo_chroma_is_mean_of_independent_channel_chromas() {
+    let finder = KeyFinder::new();
+    let rate = 22050;
+    let left: Vec<_> = (0..93001).map(|i| sine_wave(i, 261.63, rate)).collect();
+    let right: Vec<_> = (0..93001)
+        .map(|i| 0.6 * sine_wave(i, 392.0, rate))
+        .collect();
+    let stereo: Vec<_> = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(&l, &r)| [l, r])
+        .collect();
+    let mut workspace = Workspace::new(rate).unwrap();
+    workspace.channels.resize(2, workspace.channels[0].clone());
+    for packet in stereo.chunks(997 * 2) {
+        finder
+            .progressive_chromagram(&mut workspace, packet, false)
+            .unwrap();
+    }
+    finder.final_chromagram(&mut workspace).unwrap();
+    let actual = collapse_chromagram(&workspace.chromagram);
+    let a = finder.detect_samples(&left, rate).unwrap();
+    let b = finder.detect_samples(&right, rate).unwrap();
+    for (value, (l, r)) in actual.iter().zip(a.chroma.iter().zip(&b.chroma)) {
+        assert_abs_diff_eq!(*value, (l + r) / 2.0, epsilon = 1e-8);
+    }
+}
+
+#[test]
+fn planar_input_matches_interleaved_conversion_across_packets() {
+    use symphonia::core::audio::{AudioSpec, layouts::CHANNEL_LAYOUT_STEREO};
+
+    // Values with low bits that disappear during Symphonia's f32 conversion.
+    let mut buffer = AudioBuffer::new(AudioSpec::new(44100, CHANNEL_LAYOUT_STEREO), 4);
+    for frame in [
+        [i32::MIN, i32::MAX],
+        [1, -7],
+        [123456789, -987654321],
+        [0, 0],
+    ] {
+        buffer.render(Some(1), &frame);
+    }
+    let decoded = GenericAudioBufferRef::S32(&buffer);
+    let mut interleaved = vec![0.0_f32; decoded.samples_interleaved()];
+    decoded.copy_to_slice_interleaved(&mut interleaved);
+    for count in [1, 2] {
+        let mut direct = Workspace::new(44100).unwrap();
+        direct.channels.resize(count, direct.channels[0].clone());
+        let mut reference = direct.channels.clone();
+        let mut energy = 0.0;
+        let mut samples = Vec::new();
+        crate::audio::convert_samples(&interleaved, if count == 1 { 2 } else { 1 }, &mut samples);
+        for _ in 0..2 {
+            direct.append_decoded(decoded.clone()).unwrap();
+            for (index, channel) in reference.iter_mut().enumerate() {
+                channel
+                    .append(
+                        samples.iter().skip(index).step_by(count).copied(),
+                        direct.dc_alpha,
+                        &mut energy,
+                    )
+                    .unwrap();
+                assert_eq!(direct.channels[index].filter_buffer, channel.filter_buffer);
+            }
+            assert_eq!(direct.input_energy.to_bits(), energy.to_bits());
+        }
+    }
+}
+
+#[test]
+fn planar_surround_downmix_preserves_all_channels() {
+    use symphonia::core::audio::{AudioSpec, layouts::CHANNEL_LAYOUT_5P1};
+
+    let mut buffer = AudioBuffer::new(AudioSpec::new(48000, CHANNEL_LAYOUT_5P1), 7);
+    buffer.render_silence(Some(1));
+    for i in 0..6 {
+        let mut frame = [0.0_f32; 6];
+        frame[i] = (i + 1) as f32 / 8.0;
+        buffer.render(Some(1), &frame);
+    }
+    let mut workspace = Workspace::new(48000).unwrap();
+    workspace
+        .append_decoded(GenericAudioBufferRef::F32(&buffer))
+        .unwrap();
+    let mut reference = Channel::default();
+    let mut energy = 0.0;
+    reference
+        .append(
+            (0..7).map(|i| i as f64 / 48.0),
+            workspace.dc_alpha,
+            &mut energy,
+        )
+        .unwrap();
+    assert_eq!(
+        &workspace.channels[0].filter_buffer[LPF_ORDER / 2..],
+        reference.filter_buffer
+    );
+    assert_eq!(workspace.input_energy.to_bits(), energy.to_bits());
+}
+
+#[test]
+fn magnitude_passes_overwrite_old_hops_and_match_per_channel_scaling() {
+    let bins: Vec<_> = (0..=FFT_FRAME_SIZE / 2)
+        .map(|i| Complex::new((i as f64).sin(), (0.7 * i as f64).cos()))
+        .collect();
+    let other: Vec<_> = bins.iter().rev().copied().collect();
+    let mut actual = vec![f64::NAN; bins.len()];
+    for channels in [2, 1] {
+        let mut reference = vec![0.0; bins.len()];
+        for (index, spectrum) in [&bins, &other].into_iter().take(channels).enumerate() {
+            accumulate_magnitudes(&mut actual, spectrum, index, channels);
+            for (out, bin) in reference.iter_mut().zip(spectrum) {
+                *out += (bin.re * bin.re + bin.im * bin.im).sqrt() / channels as f64;
+            }
+            assert_eq!(actual, reference);
+        }
+    }
+}
+
+#[test]
+fn spectral_stats_match_separate_reductions_and_last_peak() {
+    let mut magnitudes: Vec<_> = (0..8193).map(|i| (i as f64).sin().abs()).collect();
+    let (start, end) = (117, 7129);
+    magnitudes[0] = 1e6;
+    magnitudes[start] = 2.0;
+    magnitudes[start + 1] = 0.0;
+    magnitudes[start + 2] = 1e-160;
+    magnitudes[end - 1] = 2.0;
+    let band = &magnitudes[start..end];
+    let stats = spectral_stats(&magnitudes, start, end);
+    assert_eq!(stats.peak, band.len() - 1);
+    assert_eq!(stats.total, magnitudes.iter().map(|x| x * x).sum::<f64>());
+    assert_eq!(stats.energy, band.iter().map(|x| x * x).sum::<f64>());
+    assert_eq!(
+        stats.log_sum,
+        band.iter()
+            .map(|x| (x * x).max(f64::MIN_POSITIVE).ln())
+            .sum::<f64>()
+    );
+    magnitudes[start..end].fill(0.0);
+    let silent = spectral_stats(&magnitudes, start, end);
+    assert_eq!((silent.energy, silent.total), (0.0, 0.0));
+}
+
+#[test]
+fn packed_layout_matches_reference_at_tile_edges() {
+    let finder = KeyFinder::new();
+    for rate in [
+        22050, 24000, 28000, 32000, 36000, 40000, 44100, 48000, 88200, 96000, 192000,
+    ] {
+        let reference = Workspace::new(rate).unwrap();
+        let stride = reference.plan.downsample_factor;
+        let input: Vec<_> = (0..12345).map(|i| 0.1 + sine_wave(i, 440., rate)).collect();
+        // Single-frame calls always use the scalar fallback.
+        let mut scalar = reference;
+        for sample in input.chunks(1) {
+            finder
+                .progressive_chromagram(&mut scalar, sample, false)
+                .unwrap();
+        }
+        finder
+            .progressive_chromagram(&mut scalar, &[], true)
+            .unwrap();
+        let expected = &scalar.channels[0].preprocessed_buffer;
+        for n in [63, 64, 65, 127, 128, 255, 256, 257, 512] {
+            let mut w = Workspace::new(rate).unwrap();
+            for packet in input.chunks(n * stride + 1) {
+                finder
+                    .progressive_chromagram(&mut w, packet, false)
+                    .unwrap();
+            }
+            finder.progressive_chromagram(&mut w, &[], true).unwrap();
+            assert_eq!(expected, &w.channels[0].preprocessed_buffer);
+            assert_eq!(
+                scalar.filtered_energy.to_bits(),
+                w.filtered_energy.to_bits()
+            );
+        }
+    }
 }

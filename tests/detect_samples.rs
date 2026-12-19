@@ -208,3 +208,132 @@ fn detects_minor_progressions_in_all_keys_with_drums_and_noise() {
 
     assert_progression_in_all_keys(&progression_in_c, &MINOR_KEYS_FROM_C, true);
 }
+
+#[test]
+fn rejects_unpitched_or_insufficient_evidence() {
+    let finder = KeyFinder::new();
+    for constant in [0.0, 0.4] {
+        let result = finder
+            .detect_samples(&vec![constant; 44100], 44100)
+            .unwrap();
+        assert_eq!(result.key, Key::Silence);
+        assert_eq!(result.confidence, 0.0);
+    }
+    for hz in [440.0, 3970.0, 0.0] {
+        let samples: Vec<_> = (0..88200)
+            .map(|i| {
+                if hz == 0.0 {
+                    deterministic_noise(i)
+                } else {
+                    (2.0 * PI * hz * i as f64 / 44100.0).cos()
+                }
+            })
+            .collect();
+        let result = finder.detect_samples(&samples, 44100).unwrap();
+        assert_eq!(
+            result.key,
+            Key::Unknown,
+            "{hz} Hz, strength {}",
+            result.tonal_strength
+        );
+        assert_eq!(result.confidence, 0.0);
+    }
+}
+
+#[test]
+fn dc_offset_preserves_ranked_musical_evidence() {
+    let samples = synthesize_progression(
+        &[[60, 64, 67], [65, 69, 72], [67, 71, 74], [60, 64, 67]],
+        false,
+    );
+    let finder = KeyFinder::new();
+    let result = finder.detect_samples(&samples, SAMPLE_RATE).unwrap();
+    let shifted: Vec<_> = samples.iter().map(|x| x + 0.3).collect();
+    let other = finder.detect_samples(&shifted, SAMPLE_RATE).unwrap();
+    assert_eq!(result.key, Key::CMajor);
+    assert_eq!(other.key, result.key);
+    assert!((other.confidence - result.confidence).abs() < 1e-10);
+    assert_eq!(result.scores.len(), 24);
+    assert_eq!(result.scores[0], (result.key, result.similarity));
+    assert!(result.scores.windows(2).all(|s| s[0].1 >= s[1].1));
+    assert!(result.confidence > 0.0 && result.confidence <= result.similarity);
+}
+
+#[test]
+fn stereo_preserves_opposite_polarity_music_and_counts_frames() {
+    use keyfinder_rs::AudioStream;
+    use std::io::Write;
+    let samples = synthesize_progression(
+        &[[60, 64, 67], [65, 69, 72], [67, 71, 74], [60, 64, 67]],
+        false,
+    );
+    let frames = samples.len() as u32;
+    let path = std::env::temp_dir().join(format!("keyfinder-stereo-{}.wav", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    let mut wav = Vec::from(*b"RIFF");
+    wav.extend((36 + frames * 4).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wav.extend(SAMPLE_RATE.to_le_bytes());
+    wav.extend((SAMPLE_RATE * 4).to_le_bytes());
+    wav.extend(b"\x04\0\x10\0data");
+    wav.extend((frames * 4).to_le_bytes());
+    for sample in samples {
+        let left = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        wav.extend(left.to_le_bytes());
+        wav.extend((-left).to_le_bytes());
+    }
+    file.write_all(&wav).unwrap();
+    drop(file);
+    let detect = |stereo, pipeline| {
+        let mut progress = Vec::new();
+        let mut stream = AudioStream::open(&path).unwrap();
+        let result = KeyFinder::new()
+            .with_stereo(stereo)
+            .with_pipeline(pipeline)
+            .detect_stream_with_progress(
+                &mut stream,
+                Some(&mut |update| progress.push(update.processed_samples)),
+            )
+            .unwrap();
+        (result, progress)
+    };
+    for (stereo, expected) in [(false, Key::Silence), (true, Key::CMajor)] {
+        let (serial, progress) = detect(stereo, false);
+        let (pipelined, pipeline_progress) = detect(stereo, true);
+        assert_eq!(serial.key, expected);
+        assert_eq!(pipelined.key, expected);
+        assert_eq!(pipelined.chroma, serial.chroma);
+        assert_eq!(pipelined.scores, serial.scores);
+        assert_eq!(pipelined.confidence, serial.confidence);
+        assert_eq!(pipeline_progress, progress);
+        assert!(progress.is_sorted());
+        assert_eq!(progress.last(), Some(&u64::from(frames)));
+    }
+    // A mono downmix cancels both channels. This fixture verifies the actual
+    // CLI and library defaults, including the legacy explicit stereo switch.
+    assert_eq!(
+        KeyFinder::new().detect_file(&path).unwrap().key,
+        Key::CMajor
+    );
+    let cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_keyfinder-rs"))
+            .arg("--json")
+            .args(args)
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let default = cli(&[]);
+    assert!(default.status.success());
+    assert_eq!(default.stdout, cli(&["--stereo"]).stdout);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&default.stdout).unwrap()[0]["key_tag"],
+        "C"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cli(&["--mono"]).stdout).unwrap()[0]["key_tag"],
+        "Silence"
+    );
+    assert!(!cli(&["--mono", "--stereo"]).status.success());
+    std::fs::remove_file(path).unwrap();
+}

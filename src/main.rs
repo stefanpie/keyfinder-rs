@@ -23,6 +23,18 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     json: bool,
 
+    /// Average channels before analysis, using less CPU on stereo files.
+    #[arg(long, conflicts_with = "stereo")]
+    mono: bool,
+
+    /// Analyze stereo channels independently and combine magnitudes (default).
+    #[arg(long)]
+    stereo: bool,
+
+    /// Overlap decoding and analysis using an extra thread per active file.
+    #[arg(long)]
+    pipeline: bool,
+
     /// Print incremental progress while processing each track.
     #[arg(long, default_value_t = false)]
     progress: bool,
@@ -37,6 +49,21 @@ struct Cli {
 }
 
 #[derive(Serialize)]
+struct Candidate {
+    key: String,
+    similarity: f64,
+}
+
+#[derive(Serialize)]
+struct Evidence {
+    similarity: f64,
+    relative_margin: f64,
+    tonal_strength: f64,
+    consistency: f64,
+    alternatives: Vec<Candidate>,
+}
+
+#[derive(Serialize)]
 struct JsonOutput {
     file: String,
     status: String,
@@ -48,6 +75,8 @@ struct JsonOutput {
     mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     confidence: Option<f64>,
+    #[serde(flatten)]
+    evidence: Option<Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -55,11 +84,14 @@ struct JsonOutput {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    let finder = KeyFinder::new()
+        .with_stereo(!cli.mono)
+        .with_pipeline(cli.pipeline);
     let jobs = cli.jobs.max(1);
     let mut results = if jobs == 1 {
-        process_files_sequential(&cli.files, cli.progress)
+        process_files_sequential(&cli.files, cli.progress, &finder)
     } else {
-        process_files_parallel(&cli.files, jobs, cli.progress)?
+        process_files_parallel(&cli.files, jobs, cli.progress, &finder)?
     };
 
     if cli.rename_with_key {
@@ -79,8 +111,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn analyse_file(path: &PathBuf, show_progress: bool) -> Result<KeyDetection> {
-    let finder = KeyFinder::new();
+fn analyse_file(finder: &KeyFinder, path: &PathBuf, show_progress: bool) -> Result<KeyDetection> {
     if show_progress {
         let mut stream = AudioStream::open(path)?;
         let label = path
@@ -149,6 +180,21 @@ fn print_json(results: &[(PathBuf, Result<KeyDetection>)]) -> Result<()> {
                 key_tag: Some(detection.key.tag()),
                 mode: Some(detection.key.mode().as_str()),
                 confidence: Some(detection.confidence),
+                evidence: Some(Evidence {
+                    similarity: detection.similarity,
+                    relative_margin: detection.relative_margin,
+                    tonal_strength: detection.tonal_strength,
+                    consistency: detection.consistency,
+                    alternatives: detection
+                        .scores
+                        .iter()
+                        .filter(|(key, score)| *key != detection.key && *score > 0.0)
+                        .map(|(key, score)| Candidate {
+                            key: key.tag(),
+                            similarity: *score,
+                        })
+                        .collect(),
+                }),
                 error: None,
             },
             Err(err) => JsonOutput {
@@ -158,6 +204,7 @@ fn print_json(results: &[(PathBuf, Result<KeyDetection>)]) -> Result<()> {
                 key_tag: None,
                 mode: None,
                 confidence: None,
+                evidence: None,
                 error: Some(err.to_string()),
             },
         })
@@ -169,12 +216,13 @@ fn print_json(results: &[(PathBuf, Result<KeyDetection>)]) -> Result<()> {
 fn process_files_sequential(
     files: &[PathBuf],
     show_progress: bool,
+    finder: &KeyFinder,
 ) -> Vec<(PathBuf, Result<KeyDetection>)> {
     files
         .iter()
         .map(|path| {
             let path_buf = path.clone();
-            let detection = analyse_file(path, show_progress)
+            let detection = analyse_file(finder, path, show_progress)
                 .with_context(|| format!("failed processing {}", path.display()));
             (path_buf, detection)
         })
@@ -184,7 +232,7 @@ fn process_files_sequential(
 fn apply_renames(results: &mut [(PathBuf, Result<KeyDetection>)]) -> Result<()> {
     for (path, detection) in results.iter_mut() {
         if let Ok(det) = detection {
-            if matches!(det.key.mode(), KeyMode::Silence) {
+            if matches!(det.key.mode(), KeyMode::Silence | KeyMode::Unknown) {
                 continue;
             }
             let tag = det.key.tag();
@@ -198,6 +246,7 @@ fn process_files_parallel(
     files: &[PathBuf],
     jobs: usize,
     show_progress: bool,
+    finder: &KeyFinder,
 ) -> Result<Vec<(PathBuf, Result<KeyDetection>)>> {
     ThreadPoolBuilder::new()
         .num_threads(jobs)
@@ -205,13 +254,13 @@ fn process_files_parallel(
         .context("failed to create thread pool")?
         .install(|| {
             if show_progress {
-                process_files_parallel_with_progress(files)
+                process_files_parallel_with_progress(finder, files)
             } else {
                 Ok(files
                     .par_iter()
                     .map(|path| {
                         let path_buf = path.clone();
-                        let detection = analyse_file(path, false)
+                        let detection = analyse_file(finder, path, false)
                             .with_context(|| format!("failed processing {}", path.display()));
                         (path_buf, detection)
                     })
@@ -248,6 +297,7 @@ fn rename_file_with_tag(path: &mut PathBuf, tag: &str) -> Result<()> {
 }
 
 fn process_files_parallel_with_progress(
+    finder: &KeyFinder,
     files: &[PathBuf],
 ) -> Result<Vec<(PathBuf, Result<KeyDetection>)>> {
     let (tx, rx) = mpsc::channel();
@@ -259,7 +309,7 @@ fn process_files_parallel_with_progress(
             || tx.clone(),
             |tx, path| {
                 let path_buf = path.clone();
-                let detection = analyse_file_with_channel(path, tx)
+                let detection = analyse_file_with_channel(finder, path, tx)
                     .with_context(|| format!("failed processing {}", path.display()));
                 (path_buf, detection)
             },
@@ -288,10 +338,10 @@ enum ProgressMessage {
 }
 
 fn analyse_file_with_channel(
+    finder: &KeyFinder,
     path: &PathBuf,
     tx: &mpsc::Sender<ProgressMessage>,
 ) -> Result<KeyDetection> {
-    let finder = KeyFinder::new();
     let mut stream = AudioStream::open(path)?;
     let label = path
         .file_name()

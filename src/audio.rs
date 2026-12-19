@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use symphonia::{
     core::{
+        audio::GenericAudioBufferRef,
         codecs::audio::{AudioDecoder, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::probe::Hint,
@@ -14,7 +15,7 @@ use symphonia::{
     default::{get_codecs, get_probe},
 };
 
-/// Streaming audio decoder that yields monophonic sample blocks.
+/// Streaming audio decoder that yields mono or interleaved sample blocks.
 pub struct AudioStream {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -96,6 +97,89 @@ impl AudioStream {
 
     /// Decode the next block of mono samples. Returns `Ok(None)` at EOF.
     pub fn next_mono_block(&mut self) -> Result<Option<Vec<f64>>> {
+        Ok(self
+            .next_interleaved_block()?
+            .map(|samples| samples_to_mono(&samples, self.channels)))
+    }
+
+    /// Decode one packet, preserving channel order within each frame.
+    pub fn next_interleaved_block(&mut self) -> Result<Option<Vec<f32>>> {
+        self.with_decoded_block(|decoded| {
+            let mut samples = vec![0.0; decoded.samples_interleaved()];
+            decoded.copy_to_slice_interleaved(&mut samples);
+            Ok(samples)
+        })
+    }
+
+    /// Decode ahead on a scoped thread. Only owned samples cross the thread
+    /// boundary, since Symphonia reuses its planes on every decoder call.
+    pub(crate) fn process_pipelined(
+        &mut self,
+        mut consume: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        use std::sync::mpsc::sync_channel;
+        #[derive(Default)]
+        struct Batch {
+            samples: Vec<f32>,
+            ends: Vec<usize>,
+        }
+
+        std::thread::scope(|scope| {
+            let (ready, batches) = sync_channel(2);
+            let (recycle, pool) = sync_channel::<Batch>(4);
+            let decoder =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+                    loop {
+                        let mut batch = pool.try_recv().unwrap_or_default();
+                        batch.samples.clear();
+                        batch.ends.clear();
+                        // Amortize thread handoff but preserve packet boundaries for
+                        // progress callbacks and floating-point accumulation order.
+                        let mut status = Ok(Some(()));
+                        while batch.samples.len() < 16384 && batch.ends.len() < 32 {
+                            status = self.with_decoded_block(|decoded| {
+                                let start = batch.samples.len();
+                                batch
+                                    .samples
+                                    .resize(start + decoded.samples_interleaved(), 0.0);
+                                decoded.copy_to_slice_interleaved(&mut batch.samples[start..]);
+                                batch.ends.push(batch.samples.len());
+                                Ok(())
+                            });
+                            if !matches!(status, Ok(Some(()))) {
+                                break;
+                            }
+                        }
+                        if !batch.ends.is_empty() && ready.send(batch).is_err() {
+                            return Ok(());
+                        }
+                        if status?.is_none() {
+                            return Ok(());
+                        }
+                    }
+                })?;
+
+            // Moving the receiver into the loop unblocks any pending send on
+            // early return, including errors from the analysis callback.
+            for batch in batches {
+                let mut start = 0;
+                for &end in &batch.ends {
+                    consume(&batch.samples[start..end])?;
+                    start = end;
+                }
+                let _ = recycle.try_send(batch);
+            }
+            decoder
+                .join()
+                .map_err(|_| anyhow!("audio decoder thread panicked"))?
+        })
+    }
+
+    /// Borrow the decoder's planes until the next packet, skipping empty blocks.
+    pub(crate) fn with_decoded_block<T>(
+        &mut self,
+        consume: impl FnOnce(GenericAudioBufferRef<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         loop {
             match self.format.next_packet() {
                 Ok(Some(packet)) => {
@@ -117,15 +201,9 @@ impl AudioStream {
                         Err(err) => return Err(err).context("failed decoding audio frame"),
                     };
 
-                    let mut samples = vec![0.0_f32; decoded.samples_interleaved()];
-                    decoded.copy_to_slice_interleaved(&mut samples);
-                    let mono = samples_to_mono(&samples, self.channels);
-
-                    if mono.is_empty() {
-                        continue;
+                    if decoded.samples_interleaved() != 0 {
+                        return consume(decoded).map(Some);
                     }
-
-                    return Ok(Some(mono));
                 }
                 Ok(None) => return Ok(None),
                 Err(SymphoniaError::IoError(err))
@@ -143,15 +221,30 @@ impl AudioStream {
 }
 
 fn samples_to_mono(samples: &[f32], channels: usize) -> Vec<f64> {
-    if channels <= 1 {
-        return samples.iter().map(|s| *s as f64).collect();
-    }
-    let mut mono = Vec::with_capacity(samples.len() / channels + 1);
-    for frame in samples.chunks(channels) {
-        let sum: f64 = frame.iter().map(|s| *s as f64).sum();
-        mono.push(sum / channels as f64);
-    }
+    let mut mono = Vec::new();
+    convert_samples(samples, channels, &mut mono);
     mono
+}
+
+pub(crate) fn convert_samples(samples: &[f32], channels: usize, output: &mut Vec<f64>) {
+    output.clear();
+    match channels {
+        0 | 1 => output.extend(samples.iter().copied().map(f64::from)),
+        2 if samples.len().is_multiple_of(2) => {
+            output.extend(
+                samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| (f64::from(pair[0]) + f64::from(pair[1])) * 0.5),
+            );
+        }
+        _ => output.extend(
+            samples
+                .chunks(channels)
+                .map(|frame| frame.iter().map(|&x| f64::from(x)).sum::<f64>() / channels as f64),
+        ),
+    }
 }
 
 #[cfg(test)]

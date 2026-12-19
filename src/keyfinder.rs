@@ -1,8 +1,7 @@
 use std::f64::consts::PI;
 
-use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use once_cell::sync::Lazy;
@@ -10,6 +9,9 @@ use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use rustfft::FftPlanner;
 
 use crate::audio::AudioStream;
+use symphonia::core::audio::{
+    Audio, AudioBuffer, GenericAudioBufferRef, conv::FromSample, sample::Sample,
+};
 
 const SEMITONES: usize = 12;
 const OCTAVES: usize = 6;
@@ -18,6 +20,11 @@ const KEYS: usize = SEMITONES * 2;
 const FFT_FRAME_SIZE: usize = 16384;
 const HOP_SIZE: usize = FFT_FRAME_SIZE / 4;
 const LPF_ORDER: usize = 160;
+const FIR_CENTER: usize = LPF_ORDER / 2;
+const TILE: usize = 256;
+const LANES: usize = 16;
+const PACKED_STRIDES: std::ops::RangeInclusive<usize> = 5..=11;
+const ROW_LEN: usize = TILE + LPF_ORDER.div_ceil(*PACKED_STRIDES.start());
 const LPF_FFT_SIZE: usize = 2048;
 const DIRECT_SK_STRETCH: f64 = 0.8;
 /// Mixxx feeds libkeyfinder 4096 decoded audio frames per analyzer call.
@@ -144,7 +151,14 @@ static TONE_PROFILE_MINOR: Lazy<Vec<f64>> = Lazy::new(|| build_tone_profile(&MIN
 #[derive(Debug, Clone)]
 pub struct KeyDetection {
     pub key: Key,
+    /// Heuristic evidence score, not a calibrated probability.
     pub confidence: f64,
+    pub similarity: f64,
+    pub relative_margin: f64,
+    pub tonal_strength: f64,
+    pub consistency: f64,
+    /// All 24 profiles in descending similarity order.
+    pub scores: Vec<(Key, f64)>,
     pub chroma: Vec<f64>,
 }
 
@@ -159,6 +173,7 @@ pub enum KeyMode {
     Major,
     Minor,
     Silence,
+    Unknown,
 }
 
 impl KeyMode {
@@ -166,27 +181,88 @@ impl KeyMode {
         match self {
             KeyMode::Major => "major",
             KeyMode::Minor => "minor",
+            KeyMode::Unknown => "unknown",
             KeyMode::Silence => "silence",
         }
     }
 }
 
+#[derive(Clone, Default)]
+struct Channel {
+    preprocessed_buffer: Vec<f64>,
+    filter_buffer: Vec<f64>,
+    phase: usize,
+    dc: Option<f64>,
+}
+
+impl Channel {
+    fn append(
+        &mut self,
+        samples: impl ExactSizeIterator<Item = f64> + Clone,
+        alpha: f64,
+        energy: &mut f64,
+    ) -> Result<()> {
+        let Some(first) = samples.clone().next() else {
+            return Ok(());
+        };
+        let mut dc = self.dc.unwrap_or(first);
+        let mut sum = *energy;
+        let start = self.filter_buffer.len();
+        self.filter_buffer.resize(start + samples.len(), 0.0);
+        for (out, sample) in self.filter_buffer[start..].iter_mut().zip(samples) {
+            if !sample.is_finite() {
+                bail!("non-finite audio sample");
+            }
+            let ac = sample - dc;
+            dc += alpha * ac;
+            sum += ac * ac;
+            *out = ac;
+        }
+        *energy = sum;
+        self.dc = Some(dc);
+        Ok(())
+    }
+}
+
 struct Workspace {
-    preprocessed_buffer: VecDeque<f64>,
-    remainder_buffer: Vec<f64>,
+    channels: Vec<Channel>,
+    dc_alpha: f64,
+    input_energy: f64,
+    filtered_energy: f64,
+    spectral_energy: f64,
+    tonal_energy: f64,
     chromagram: Vec<Vec<f64>>,
-    downsample_factor: usize,
-    lpf: LowPassFilter,
-    chroma_transform: ChromaTransform,
-    fft: Arc<dyn RealToComplex<f64>>,
+    plan: Arc<AnalysisPlan>,
+    packed: Vec<f64>,
     spectrum: Vec<Complex<f64>>,
     scratch: Vec<Complex<f64>>,
     magnitudes: Vec<f64>,
     frame: Vec<f64>,
 }
 
-impl Workspace {
-    fn new(sample_rate: u32) -> Result<Self> {
+// Share immutable filter coefficients and kernels across files. Keep the
+// cache bounded even when streams report unusual sample rates.
+struct AnalysisPlan {
+    sample_rate: u32,
+    downsample_factor: usize,
+    lpf: LowPassFilter,
+    pairs: [f64; FIR_CENTER],
+    phase_pairs: Vec<(usize, usize, f64)>,
+    phase_center: usize,
+    chroma_transform: ChromaTransform,
+}
+
+static FFT: Lazy<Arc<dyn RealToComplex<f64>>> =
+    Lazy::new(|| RealFftPlanner::new().plan_fft_forward(FFT_FRAME_SIZE));
+static CLASSIFIER: Lazy<KeyClassifier> = Lazy::new(KeyClassifier::new);
+
+impl AnalysisPlan {
+    fn for_rate(sample_rate: u32) -> Result<Arc<Self>> {
+        static PLANS: Mutex<Vec<Arc<AnalysisPlan>>> = Mutex::new(Vec::new());
+        let mut plans = PLANS.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(plan) = plans.iter().find(|p| p.sample_rate == sample_rate) {
+            return Ok(Arc::clone(plan));
+        }
         let lpf_cutoff = get_last_frequency() * 1.012;
         let ds_cutoff = get_last_frequency() * 1.10;
         let mut downsample_factor = (sample_rate as f64 / 2.0 / ds_cutoff).floor() as usize;
@@ -198,20 +274,110 @@ impl Workspace {
         let lpf = LowPassFilter::new(LPF_ORDER, sample_rate, lpf_cutoff, LPF_FFT_SIZE)?;
         let chroma_transform = ChromaTransform::new(downsampled_rate)?;
 
-        let mut planner = RealFftPlanner::<f64>::new();
-        let fft = planner.plan_fft_forward(FFT_FRAME_SIZE);
-        let spectrum = fft.make_output_vec();
-        let scratch = fft.make_scratch_vec();
+        // The inverse FFT can leave mirrored taps a few ulps apart.
+        // Average each pair once so the effective impulse response is symmetric.
+        let pairs =
+            std::array::from_fn(|i| (lpf.coefficients[i] + lpf.coefficients[LPF_ORDER - i]) * 0.5);
+        let offset = |i: usize| (i % downsample_factor) * ROW_LEN + i / downsample_factor;
+        let phase_pairs = if PACKED_STRIDES.contains(&downsample_factor) {
+            pairs
+                .iter()
+                .enumerate()
+                .map(|(i, &tap)| (offset(i), offset(LPF_ORDER - i), tap))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plan = Arc::new(Self {
+            sample_rate,
+            downsample_factor,
+            pairs,
+            phase_pairs,
+            phase_center: offset(FIR_CENTER),
+            lpf,
+            chroma_transform,
+        });
+        if plans.len() >= 8 {
+            plans.remove(0);
+        }
+        plans.push(Arc::clone(&plan));
+        Ok(plan)
+    }
+}
+
+impl Workspace {
+    // Preserve Symphonia's original f32 rounding before widening to f64.
+    fn append_planes<S: Sample>(&mut self, buffer: &AudioBuffer<S>) -> Result<()>
+    where
+        f32: FromSample<S>,
+    {
+        let widen = |&s: &S| f64::from(f32::from_sample(s));
+        if self.channels.len() == 1 && buffer.num_planes() == 2 {
+            let (left, right) = buffer.plane_pair(0, 1).unwrap();
+            self.channels[0].append(
+                left.iter()
+                    .zip(right)
+                    .map(|(l, r)| (widen(l) + widen(r)) * 0.5),
+                self.dc_alpha,
+                &mut self.input_energy,
+            )?;
+        } else if buffer.num_planes() > 2 {
+            // Match the interleaved downmix's channel order and f64 summation.
+            let mono = (0..buffer.frames()).map(|i| {
+                buffer
+                    .iter_planes()
+                    .map(|plane| widen(&plane[i]))
+                    .sum::<f64>()
+                    / buffer.num_planes() as f64
+            });
+            self.channels[0].append(mono, self.dc_alpha, &mut self.input_energy)?;
+        } else {
+            for (channel, plane) in self.channels.iter_mut().zip(buffer.iter_planes()) {
+                channel.append(
+                    plane.iter().map(widen),
+                    self.dc_alpha,
+                    &mut self.input_energy,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_decoded(&mut self, decoded: GenericAudioBufferRef<'_>) -> Result<()> {
+        use GenericAudioBufferRef::*;
+        match decoded {
+            F32(b) => self.append_planes(b),
+            S32(b) => self.append_planes(b),
+            S16(b) => self.append_planes(b),
+            S24(b) => self.append_planes(b),
+            U8(b) => self.append_planes(b),
+            S8(b) => self.append_planes(b),
+            U16(b) => self.append_planes(b),
+            U24(b) => self.append_planes(b),
+            U32(b) => self.append_planes(b),
+            F64(b) => self.append_planes(b),
+        }
+    }
+
+    fn new(sample_rate: u32) -> Result<Self> {
+        let plan = AnalysisPlan::for_rate(sample_rate)?;
+        let spectrum = FFT.make_output_vec();
+        let scratch = FFT.make_scratch_vec();
         let magnitudes = vec![0.0; spectrum.len()];
 
         Ok(Self {
-            preprocessed_buffer: VecDeque::new(),
-            remainder_buffer: Vec::new(),
+            channels: vec![Channel {
+                filter_buffer: vec![0.0; LPF_ORDER / 2],
+                ..Default::default()
+            }],
+            dc_alpha: 1.0 - (-2.0 * PI * 5.0 / sample_rate as f64).exp(),
+            input_energy: 0.0,
+            filtered_energy: 0.0,
+            spectral_energy: 0.0,
+            tonal_energy: 0.0,
             chromagram: Vec::new(),
-            downsample_factor,
-            lpf,
-            chroma_transform,
-            fft,
+            packed: Vec::new(),
+            plan,
             spectrum,
             scratch,
             magnitudes,
@@ -248,6 +414,7 @@ pub enum Key {
     AbMajor,
     AbMinor,
     Silence,
+    Unknown,
 }
 
 impl Key {
@@ -296,6 +463,7 @@ impl Key {
             Key::GMajor | Key::GMinor => "G",
             Key::AbMajor | Key::AbMinor => "Ab",
             Key::Silence => "Silence",
+            Key::Unknown => "Unknown",
         }
     }
 
@@ -326,6 +494,7 @@ impl Key {
             | Key::GMinor
             | Key::AbMinor => KeyMode::Minor,
             Key::Silence => KeyMode::Silence,
+            Key::Unknown => KeyMode::Unknown,
         }
     }
 
@@ -333,12 +502,14 @@ impl Key {
         match self.mode() {
             KeyMode::Major => self.label().to_string(),
             KeyMode::Minor => format!("{}m", self.label()),
-            KeyMode::Silence => self.label().to_string(),
+            KeyMode::Silence | KeyMode::Unknown => self.label().to_string(),
         }
     }
 }
 
 pub struct KeyFinder {
+    pipeline: bool,
+    stereo: bool,
     window: Vec<f64>,
 }
 
@@ -348,11 +519,71 @@ impl Default for KeyFinder {
     }
 }
 
+impl Channel {
+    // Group input by phase so 16 adjacent output centres use contiguous reads.
+    // Both layouts accumulate the same mirrored pairs, then the centre tap.
+    fn packed_fir(
+        &mut self,
+        plan: &AnalysisPlan,
+        ready: usize,
+        scratch: &mut Vec<f64>,
+        energy: &mut f64,
+    ) {
+        let stride = plan.downsample_factor;
+        scratch.resize(stride * ROW_LEN, 0.0);
+        while self.phase < ready {
+            let count = (ready - self.phase).div_ceil(stride).min(TILE);
+            let input = &self.filter_buffer[self.phase..][..(count - 1) * stride + LPF_ORDER + 1];
+            for (phase, row) in scratch.as_chunks_mut::<ROW_LEN>().0.iter_mut().enumerate() {
+                for (x, &v) in row.iter_mut().zip(input.iter().skip(phase).step_by(stride)) {
+                    *x = v;
+                }
+            }
+            for base in (0..count).step_by(LANES) {
+                let mut sums = [0.0; LANES];
+                for &(left, right, tap) in &plan.phase_pairs {
+                    let a = &scratch[base + left..][..LANES];
+                    let b = &scratch[base + right..][..LANES];
+                    for lane in 0..LANES {
+                        sums[lane] += (a[lane] + b[lane]) * tap;
+                    }
+                }
+                let center = &scratch[base + plan.phase_center..][..LANES];
+                for lane in 0..LANES {
+                    sums[lane] += center[lane] * plan.lpf.coefficients[FIR_CENTER];
+                }
+                // Ignore padding in the final partial group.
+                for &sum in sums.iter().take(count - base) {
+                    let sample = sum / plan.lpf.gain;
+                    *energy += sample * sample;
+                    self.preprocessed_buffer.push(sample);
+                }
+            }
+            self.phase += count * stride;
+        }
+    }
+}
+
 impl KeyFinder {
     pub fn new() -> Self {
         Self {
+            pipeline: false,
+            stereo: true,
             window: blackman_window(FFT_FRAME_SIZE),
         }
+    }
+
+    /// Preserve both channels of stereo files until after the FFT (default).
+    /// Mono and surround files retain their existing treatment.
+    pub fn with_stereo(mut self, enabled: bool) -> Self {
+        self.stereo = enabled;
+        self
+    }
+
+    /// Overlap file decoding with DSP using one additional thread per stream.
+    pub fn with_pipeline(mut self, enabled: bool) -> Self {
+        self.pipeline = enabled;
+        self
     }
 
     /// Detect the musical key from an audio file path.
@@ -373,9 +604,9 @@ impl KeyFinder {
     /// container. `samples` must be ordered in time and use `sample_rate` Hz.
     pub fn detect_samples(&self, samples: &[f64], sample_rate: u32) -> Result<KeyDetection> {
         let mut workspace = Workspace::new(sample_rate)?;
-        let mut pending = Vec::new();
-        self.consume_mixxx_sized_chunks(&mut workspace, &mut pending, samples)?;
-        self.flush_analysis_chunk(&mut workspace, &mut pending)?;
+        for chunk in samples.chunks(MIXXX_ANALYSIS_FRAMES_PER_CHUNK) {
+            self.progressive_chromagram(&mut workspace, chunk, false)?;
+        }
         self.final_chromagram(&mut workspace)?;
         self.detection_from_workspace(&workspace)
     }
@@ -389,11 +620,13 @@ impl KeyFinder {
         let mut workspace = Workspace::new(stream.sample_rate())?;
         let total_samples = stream.total_samples();
         let mut processed_samples = 0_u64;
-        let mut pending = Vec::new();
-
-        while let Some(block) = stream.next_mono_block()? {
-            processed_samples += block.len() as u64;
-            self.consume_mixxx_sized_chunks(&mut workspace, &mut pending, &block)?;
+        let stereo = self.stereo && stream.channels() == 2;
+        if stereo {
+            workspace.channels.resize(2, workspace.channels[0].clone());
+        }
+        let channels = stream.channels();
+        let mut report = |frames: usize| {
+            processed_samples += frames as u64;
             notify_progress(
                 &mut progress,
                 ProgressUpdate {
@@ -401,9 +634,37 @@ impl KeyFinder {
                     total_samples,
                 },
             );
+        };
+        let mut block = Vec::new();
+        let mix_channels = if stereo { 1 } else { channels };
+        if self.pipeline {
+            stream.process_pipelined(|packet| {
+                crate::audio::convert_samples(packet, mix_channels, &mut block);
+                self.progressive_chromagram(&mut workspace, &block, false)?;
+                report(block.len() / workspace.channels.len());
+                Ok(())
+            })?;
+        } else {
+            let mut packet = Vec::new();
+            while let Some(frames) = stream.with_decoded_block(|decoded| {
+                if decoded.num_planes() == channels {
+                    let frames = decoded.frames();
+                    workspace.append_decoded(decoded)?;
+                    self.filter_and_analyse(&mut workspace, false)?;
+                    Ok(frames)
+                } else {
+                    // Preserve frame grouping if the decoder changes the channel count.
+                    packet.resize(decoded.samples_interleaved(), 0.0);
+                    decoded.copy_to_slice_interleaved(packet.as_mut_slice());
+                    crate::audio::convert_samples(&packet, mix_channels, &mut block);
+                    self.progressive_chromagram(&mut workspace, &block, false)?;
+                    Ok(block.len() / workspace.channels.len())
+                }
+            })? {
+                report(frames);
+            }
         }
 
-        self.flush_analysis_chunk(&mut workspace, &mut pending)?;
         self.final_chromagram(&mut workspace)?;
 
         notify_progress(
@@ -417,52 +678,56 @@ impl KeyFinder {
         self.detection_from_workspace(&workspace)
     }
 
-    fn consume_mixxx_sized_chunks(
-        &self,
-        workspace: &mut Workspace,
-        pending: &mut Vec<f64>,
-        samples: &[f64],
-    ) -> Result<()> {
-        pending.extend_from_slice(samples);
-        let complete_samples =
-            pending.len() / MIXXX_ANALYSIS_FRAMES_PER_CHUNK * MIXXX_ANALYSIS_FRAMES_PER_CHUNK;
-
-        for chunk in pending[..complete_samples]
-            .as_chunks::<MIXXX_ANALYSIS_FRAMES_PER_CHUNK>()
-            .0
-        {
-            self.progressive_chromagram(workspace, chunk, false)?;
-        }
-        if complete_samples > 0 {
-            pending.drain(..complete_samples);
-        }
-        Ok(())
-    }
-
-    fn flush_analysis_chunk(
-        &self,
-        workspace: &mut Workspace,
-        pending: &mut Vec<f64>,
-    ) -> Result<()> {
-        if !pending.is_empty() {
-            self.progressive_chromagram(workspace, pending, false)?;
-            pending.clear();
-        }
-        Ok(())
-    }
-
     fn detection_from_workspace(&self, workspace: &Workspace) -> Result<KeyDetection> {
         if workspace.chromagram.is_empty() {
             bail!("chromagram extraction produced zero hops");
         }
 
         let chroma_vector = collapse_chromagram(&workspace.chromagram);
-        let classifier = KeyClassifier::new();
-        let (key, confidence) = classifier.classify(&chroma_vector)?;
+        let classifier = &*CLASSIFIER;
+        let scores = classifier.rank(&chroma_vector)?;
+        let (top_key, top_similarity) = scores[0];
+        let second = scores[1];
+        let relative_pair = are_relative_keys(top_key, second.0);
+        // Relative major/minor keys describe the same pitch-class collection.
+        // Treat a close score between them as agreement, while keeping the
+        // higher-scoring mode as the output label.
+        let (winner, similarity, runner_up) = if relative_pair {
+            (top_key, top_similarity, scores[2].1)
+        } else {
+            (top_key, top_similarity, second.1)
+        };
+        let relative_margin = (similarity - runner_up) / similarity.max(f64::EPSILON);
+        let tonal_strength =
+            workspace.tonal_energy / workspace.spectral_energy.max(f64::MIN_POSITIVE);
+        let consistency = classifier.consistency(&workspace.chromagram, winner)?;
+        let retained = workspace.filtered_energy * workspace.plan.downsample_factor as f64
+            / workspace.input_energy.max(f64::MIN_POSITIVE);
+        // Conservative rejection of out-of-band, unpitched and tied inputs.
+        let key = if workspace.input_energy == 0.0 {
+            Key::Silence
+        } else if retained < 0.001
+            || tonal_strength < 0.2
+            || (!relative_pair && relative_margin < 0.001)
+        {
+            Key::Unknown
+        } else {
+            winner
+        };
+        let confidence = if key == winner {
+            similarity * (relative_margin * tonal_strength * consistency).cbrt()
+        } else {
+            0.0
+        };
 
         Ok(KeyDetection {
             key,
             confidence,
+            similarity,
+            relative_margin,
+            tonal_strength,
+            consistency,
+            scores,
             chroma: chroma_vector,
         })
     }
@@ -473,95 +738,272 @@ impl KeyFinder {
         chunk: &[f64],
         flush_remainder: bool,
     ) -> Result<()> {
-        if chunk.is_empty() && workspace.remainder_buffer.is_empty() {
-            return Ok(());
+        // A 5 Hz DC blocker initialized to the first sample avoids a startup
+        // impulse on constant input. State persists across decoder packets.
+        let count = workspace.channels.len();
+        if !chunk.len().is_multiple_of(count) {
+            bail!("incomplete audio frame");
         }
-
-        let mut working = Vec::with_capacity(workspace.remainder_buffer.len() + chunk.len());
-        working.append(&mut workspace.remainder_buffer);
-        working.extend_from_slice(chunk);
-
-        let ds_factor = workspace.downsample_factor;
-        if ds_factor == 0 {
-            bail!("downsample factor must be > 0");
+        for (index, channel) in workspace.channels.iter_mut().enumerate() {
+            channel.append(
+                chunk.iter().skip(index).step_by(count).copied(),
+                workspace.dc_alpha,
+                &mut workspace.input_energy,
+            )?;
         }
+        self.filter_and_analyse(workspace, flush_remainder)
+    }
 
-        if !flush_remainder && !working.is_empty() {
-            let buffer_excess = working.len() % ds_factor;
-            if buffer_excess != 0 {
-                workspace.remainder_buffer = working.split_off(working.len() - buffer_excess);
+    fn filter_and_analyse(&self, workspace: &mut Workspace, flush_remainder: bool) -> Result<()> {
+        for channel in &mut workspace.channels {
+            if flush_remainder {
+                channel.filter_buffer.extend([0.0; LPF_ORDER / 2]);
             }
-        }
 
-        if working.is_empty() {
-            return Ok(());
+            // Only emit centres with full look-ahead. Preserve both the overlap
+            // and the distance to the next decimated centre across calls.
+            let ready = channel.filter_buffer.len().saturating_sub(LPF_ORDER);
+            let filter = &workspace.plan.lpf;
+            // Packing pays off for at least four groups at common audio rates.
+            let stride = workspace.plan.downsample_factor;
+            if PACKED_STRIDES.contains(&stride) && ready > channel.phase + (4 * LANES - 1) * stride
+            {
+                channel.packed_fir(
+                    &workspace.plan,
+                    ready,
+                    &mut workspace.packed,
+                    &mut workspace.filtered_energy,
+                );
+            }
+            while channel.phase + 7 * stride < ready {
+                let input = &channel.filter_buffer[channel.phase..];
+                let windows: [&[f64]; 8] =
+                    std::array::from_fn(|lane| &input[lane * stride..][..=LPF_ORDER]);
+                let mut sums = [0.0; 8];
+                for (i, &tap) in workspace.plan.pairs.iter().enumerate() {
+                    for lane in 0..8 {
+                        sums[lane] += (windows[lane][i] + windows[lane][LPF_ORDER - i]) * tap;
+                    }
+                }
+                for lane in 0..8 {
+                    sums[lane] += windows[lane][FIR_CENTER] * filter.coefficients[FIR_CENTER];
+                }
+                for sum in sums {
+                    let sample = sum / filter.gain;
+                    workspace.filtered_energy += sample * sample;
+                    channel.preprocessed_buffer.push(sample);
+                }
+                channel.phase += 8 * stride;
+            }
+            while channel.phase < ready {
+                let window = &channel.filter_buffer[channel.phase..][..=LPF_ORDER];
+                let mut sum = 0.0;
+                for (i, &tap) in workspace.plan.pairs.iter().enumerate() {
+                    sum += (window[i] + window[LPF_ORDER - i]) * tap;
+                }
+                sum += window[FIR_CENTER] * filter.coefficients[FIR_CENTER];
+                let sample = sum / filter.gain;
+                workspace.filtered_energy += sample * sample;
+                channel.preprocessed_buffer.push(sample);
+                channel.phase += workspace.plan.downsample_factor;
+            }
+            channel.phase -= ready;
+            channel.filter_buffer.drain(..ready);
         }
-
-        let filtered = workspace.lpf.apply(&working);
-        let downsampled = downsample(&filtered, ds_factor);
-        for sample in downsampled {
-            workspace.preprocessed_buffer.push_back(sample);
-        }
-
         self.chromagram_of_buffered_audio(workspace)
     }
 
     fn final_chromagram(&self, workspace: &mut Workspace) -> Result<()> {
         self.progressive_chromagram(workspace, &[], true)?;
-        if workspace.preprocessed_buffer.is_empty() {
+        if workspace.channels[0].preprocessed_buffer.is_empty() {
             bail!("no audio samples available after preprocessing");
         }
 
-        let sample_count = workspace.preprocessed_buffer.len();
+        let sample_count = workspace.channels[0].preprocessed_buffer.len();
         let padded_hop_count = sample_count.div_ceil(HOP_SIZE).max(1);
         let final_sample_length = FFT_FRAME_SIZE + (padded_hop_count - 1) * HOP_SIZE;
-        if workspace.preprocessed_buffer.len() < final_sample_length {
-            workspace
-                .preprocessed_buffer
-                .resize(final_sample_length, 0.0);
+        for channel in &mut workspace.channels {
+            channel.preprocessed_buffer.resize(final_sample_length, 0.0);
         }
 
         self.chromagram_of_buffered_audio(workspace)
     }
 
     fn chromagram_of_buffered_audio(&self, workspace: &mut Workspace) -> Result<()> {
-        let available = workspace.preprocessed_buffer.len();
+        let available = workspace.channels[0].preprocessed_buffer.len();
         if available < FFT_FRAME_SIZE {
             return Ok(());
         }
 
         let hops = 1 + (available - FFT_FRAME_SIZE) / HOP_SIZE;
         for hop in 0..hops {
-            for sample in 0..FFT_FRAME_SIZE {
-                let index = hop * HOP_SIZE + sample;
-                workspace.frame[sample] = *workspace.preprocessed_buffer.get(index).unwrap_or(&0.0);
-            }
-            apply_window(&mut workspace.frame, &self.window);
-            workspace
-                .fft
-                .process_with_scratch(
+            // Average magnitudes, so phase cancellation cannot erase a note.
+            for (index, channel) in workspace.channels.iter().enumerate() {
+                let input = &channel.preprocessed_buffer[hop * HOP_SIZE..][..FFT_FRAME_SIZE];
+                for ((out, &sample), &weight) in
+                    workspace.frame.iter_mut().zip(input).zip(&self.window)
+                {
+                    *out = sample * weight;
+                }
+                FFT.process_with_scratch(
                     &mut workspace.frame,
                     &mut workspace.spectrum,
                     &mut workspace.scratch,
                 )
                 .map_err(|err| anyhow!("FFT execution failed: {err}"))?;
 
-            for (i, complex) in workspace.spectrum.iter().enumerate() {
-                workspace.magnitudes[i] =
-                    (complex.re * complex.re + complex.im * complex.im).sqrt();
+                accumulate_magnitudes(
+                    &mut workspace.magnitudes,
+                    &workspace.spectrum,
+                    index,
+                    workspace.channels.len(),
+                );
             }
 
             let chroma_vec = workspace
+                .plan
                 .chroma_transform
                 .chroma_vector(&workspace.magnitudes);
+            // Weight by frame energy so padded tails and silence don't vote
+            // as strongly as the musical content.
+            let offsets = &workspace.plan.chroma_transform.band_offsets;
+            let start = offsets[0];
+            let end = offsets[BANDS - 1] + 1;
+            let spectrum = &workspace.magnitudes[start..end];
+            let SpectralStats {
+                energy,
+                total,
+                peak,
+                log_sum,
+            } = spectral_stats(&workspace.magnitudes, start, end);
+            if energy > 0.0 {
+                let mean = energy / spectrum.len() as f64;
+                let geometric = (log_sum / spectrum.len() as f64).exp();
+                // White noise has expected power flatness near 0.56.
+                let peakedness = (1.0 - geometric / mean / 0.56).clamp(0.0, 1.0);
+                // A single sinusoid spreads over several Blackman bins.
+                // Measure its main lobe in power before chroma weighting.
+                let dominant = spectrum[peak.saturating_sub(3)..(peak + 4).min(spectrum.len())]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f64>()
+                    / energy;
+                let diversity = (2.0 * (1.0 - dominant)).clamp(0.0, 1.0);
+                workspace.tonal_energy += energy * peakedness * diversity;
+                workspace.spectral_energy += total;
+            }
             workspace.chromagram.push(chroma_vec);
         }
 
         let discard = hops * HOP_SIZE;
-        for _ in 0..discard {
-            workspace.preprocessed_buffer.pop_front();
+        for channel in &mut workspace.channels {
+            channel.preprocessed_buffer.drain(..discard);
         }
         Ok(())
+    }
+}
+
+fn are_relative_keys(a: Key, b: Key) -> bool {
+    fn pitch_class(key: Key) -> Option<(usize, bool)> {
+        use Key::*;
+        Some(match key {
+            AMajor => (9, false),
+            AMinor => (9, true),
+            BbMajor => (10, false),
+            BbMinor => (10, true),
+            BMajor => (11, false),
+            BMinor => (11, true),
+            CMajor => (0, false),
+            CMinor => (0, true),
+            DbMajor => (1, false),
+            DbMinor => (1, true),
+            DMajor => (2, false),
+            DMinor => (2, true),
+            EbMajor => (3, false),
+            EbMinor => (3, true),
+            EMajor => (4, false),
+            EMinor => (4, true),
+            FMajor => (5, false),
+            FMinor => (5, true),
+            GbMajor => (6, false),
+            GbMinor => (6, true),
+            GMajor => (7, false),
+            GMinor => (7, true),
+            AbMajor => (8, false),
+            AbMinor => (8, true),
+            Silence | Unknown => return None,
+        })
+    }
+    match (pitch_class(a), pitch_class(b)) {
+        (Some((x, major)), Some((y, other_major))) if major != other_major => {
+            if major {
+                (x + 9) % 12 == y
+            } else {
+                (y + 9) % 12 == x
+            }
+        }
+        _ => false,
+    }
+}
+
+// The first FFT overwrites the previous hop. Keep the stereo scaling
+// before addition to match the original rounding, even for tiny inputs.
+fn accumulate_magnitudes(
+    output: &mut [f64],
+    spectrum: &[Complex<f64>],
+    channel: usize,
+    channels: usize,
+) {
+    let bins = output.iter_mut().zip(spectrum);
+    let magnitude = |x: &Complex<f64>| (x.re * x.re + x.im * x.im).sqrt();
+    match (channel, channels) {
+        (0, 1) => bins.for_each(|(out, x)| *out = magnitude(x)),
+        (0, 2) => bins.for_each(|(out, x)| *out = magnitude(x) * 0.5),
+        (1, 2) => bins.for_each(|(out, x)| *out += magnitude(x) * 0.5),
+        _ => unreachable!("analysis uses one or two channels"),
+    }
+}
+
+#[derive(Default)]
+struct SpectralStats {
+    energy: f64,
+    total: f64,
+    peak: usize,
+    log_sum: f64,
+}
+
+// Accumulate power, log power and the peak in one pass over the analysis
+// band. Keep each sum in bin order and choose the last maximum on ties.
+fn spectral_stats(magnitudes: &[f64], start: usize, end: usize) -> SpectralStats {
+    let band = &magnitudes[start..end];
+    // Silent and padded frames need no logarithms. As before, frames with
+    // zero in-band energy contribute nothing to either energy accumulator.
+    if band.iter().all(|&x| x == 0.0) {
+        return SpectralStats::default();
+    }
+    let mut energy = 0.0;
+    let mut total = magnitudes[..start].iter().map(|x| x * x).sum::<f64>();
+    let mut peak = 0;
+    let mut log_sum = 0.0;
+    let mut maximum = 0.0_f64;
+    for (i, &magnitude) in band.iter().enumerate() {
+        let power = magnitude * magnitude;
+        energy += power;
+        log_sum += power.max(f64::MIN_POSITIVE).ln();
+        total += power;
+        if magnitude.total_cmp(&maximum).is_ge() {
+            maximum = magnitude;
+            peak = i;
+        }
+    }
+    for x in &magnitudes[end..] {
+        total += x * x;
+    }
+    SpectralStats {
+        energy,
+        total,
+        peak,
+        log_sum,
     }
 }
 
@@ -589,6 +1031,7 @@ fn get_last_frequency() -> f64 {
     FREQUENCIES[BANDS - 1]
 }
 
+#[cfg(test)]
 fn downsample(samples: &[f64], factor: usize) -> Vec<f64> {
     if factor <= 1 {
         return samples.to_vec();
@@ -600,12 +1043,6 @@ fn downsample(samples: &[f64], factor: usize) -> Vec<f64> {
         index += factor;
     }
     output
-}
-
-fn apply_window(frame: &mut [f64], window: &[f64]) {
-    for (sample, win) in frame.iter_mut().zip(window.iter()) {
-        *sample *= *win;
-    }
 }
 
 fn blackman_window(size: usize) -> Vec<f64> {
@@ -707,9 +1144,9 @@ impl LowPassFilter {
         Ok(Self { coefficients, gain })
     }
 
+    #[cfg(test)]
     fn apply(&self, samples: &[f64]) -> Vec<f64> {
         let mut output = vec![0.0_f64; samples.len()];
-        let norm = 1.0 / self.gain;
         let delay = self.coefficients.len() / 2;
 
         // Match libkeyfinder's centred FIR convolution. Each output sample is
@@ -728,7 +1165,7 @@ impl LowPassFilter {
                     sum += coefficient * sample;
                 }
             }
-            *output_sample = sum * norm;
+            *output_sample = sum / self.gain;
         }
         output
     }
@@ -864,8 +1301,7 @@ impl ToneProfile {
         let mut input_norm = 0.0;
         let rotation = offset % SEMITONES;
 
-        for octave in 0..OCTAVES {
-            let tonic = &self.tonics[octave];
+        for (octave, tonic) in self.tonics.iter().enumerate() {
             for semitone in 0..SEMITONES {
                 let input_idx = octave * SEMITONES + semitone;
                 let profile_idx = (tonic.base + semitone + SEMITONES - rotation) % SEMITONES;
@@ -888,7 +1324,6 @@ impl ToneProfile {
 struct KeyClassifier {
     major: ToneProfile,
     minor: ToneProfile,
-    silence: ToneProfile,
 }
 
 impl KeyClassifier {
@@ -897,30 +1332,37 @@ impl KeyClassifier {
             ToneProfile::new(&TONE_PROFILE_MAJOR).expect("major tone profile must be valid");
         let minor =
             ToneProfile::new(&TONE_PROFILE_MINOR).expect("minor tone profile must be valid");
-        let silence =
-            ToneProfile::new(&[0.0_f64; BANDS]).expect("silence tone profile must be valid");
-        Self {
-            major,
-            minor,
-            silence,
-        }
+        Self { major, minor }
     }
 
-    fn classify(&self, chroma: &[f64]) -> Result<(Key, f64)> {
+    // Eight hops span roughly 4–8 seconds at supported analysis rates.
+    fn consistency(&self, hops: &[Vec<f64>], winner: Key) -> Result<f64> {
+        let mut total = 0.0;
+        let mut agreement = 0.0;
+        for group in hops.chunks(8) {
+            let local = collapse_chromagram(group);
+            let weight = local.iter().sum::<f64>() * group.len() as f64;
+            total += weight;
+            if self.rank(&local)?[0].0 == winner {
+                agreement += weight;
+            }
+        }
+        Ok(agreement / total.max(f64::MIN_POSITIVE))
+    }
+
+    fn rank(&self, chroma: &[f64]) -> Result<Vec<(Key, f64)>> {
         let mut scores = [0.0_f64; KEYS];
         for i in 0..SEMITONES {
             scores[i * 2] = self.major.cosine_similarity(chroma, i)?;
             scores[i * 2 + 1] = self.minor.cosine_similarity(chroma, i)?;
         }
-        let mut best_score = self.silence.cosine_similarity(chroma, 0)?;
-        let mut best_key = Key::Silence;
-        for (i, score) in scores.iter().enumerate() {
-            if *score > best_score {
-                best_score = *score;
-                best_key = Key::from_index(i);
-            }
-        }
-        Ok((best_key, best_score))
+        let mut ranked: Vec<_> = scores
+            .into_iter()
+            .enumerate()
+            .map(|(i, score)| (Key::from_index(i), score.clamp(0.0, 1.0)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(ranked)
     }
 }
 
