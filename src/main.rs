@@ -232,7 +232,7 @@ fn process_files_sequential(
 fn apply_renames(results: &mut [(PathBuf, Result<KeyDetection>)]) -> Result<()> {
     for (path, detection) in results.iter_mut() {
         if let Ok(det) = detection {
-            if matches!(det.key.mode(), KeyMode::Silence | KeyMode::Unknown) {
+            if det.key.mode() == KeyMode::Silence {
                 continue;
             }
             let tag = det.key.tag();

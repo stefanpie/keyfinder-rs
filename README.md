@@ -58,16 +58,15 @@ Use `--json` for the evidence behind a result.
   agree with the global key. A track fitting in one section gives no independent
   check of agreement.
 - `alternatives` lists the remaining positive-scoring profiles in descending
-  order. For an unknown key it includes the highest-scoring candidate too.
+  order.
 
 Confidence equals similarity times the geometric mean of relative margin,
 tonal strength and consistency. It is an uncalibrated heuristic on a 0–1 scale.
 Revisit any thresholds based on the old score.
 
-Constant audio returns `Silence`. The detector returns `Unknown` if the estimated
-retained energy fraction is below 0.001, tonal strength is below 0.2, or relative
-margin is below 0.001. These provisional cutoffs were tested on synthetic signals.
-Both outcomes have zero confidence and skip automatic renaming.
+Constant audio returns `Silence`, which has zero confidence and skips automatic
+renaming. All other audio gets a key, even noise or unpitched material, so check
+`confidence` before relying on a result.
 
 **Warning** — For detected musical keys, `--rename-with-key` can overwrite an
 existing destination file. Check for collisions before using it.

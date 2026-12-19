@@ -173,7 +173,6 @@ pub enum KeyMode {
     Major,
     Minor,
     Silence,
-    Unknown,
 }
 
 impl KeyMode {
@@ -181,7 +180,6 @@ impl KeyMode {
         match self {
             KeyMode::Major => "major",
             KeyMode::Minor => "minor",
-            KeyMode::Unknown => "unknown",
             KeyMode::Silence => "silence",
         }
     }
@@ -192,43 +190,104 @@ struct Channel {
     preprocessed_buffer: Vec<f64>,
     filter_buffer: Vec<f64>,
     phase: usize,
-    dc: Option<f64>,
+    offset: Option<f64>,
+    dc: f64,
 }
 
-impl Channel {
-    fn append(
-        &mut self,
-        samples: impl ExactSizeIterator<Item = f64> + Clone,
-        alpha: f64,
-        energy: &mut f64,
-    ) -> Result<()> {
-        let Some(first) = samples.clone().next() else {
-            return Ok(());
+/// `a * b + c`, fused where the target has the instruction. Without it,
+/// `mul_add` calls a slow library routine.
+#[inline(always)]
+fn multiply_add(a: f64, b: f64, c: f64) -> f64 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// Append one plane to each of `N` channels, subtracting each channel's first
+/// sample. That keeps a constant offset from stepping against the filter's
+/// zero padding. The DC blocker itself runs after decimation. Sets
+/// `has_signal` if any channel differs from its first sample.
+fn append_centred<const N: usize>(
+    channels: &mut [Channel],
+    planes: [impl Iterator<Item = f64>; N],
+    has_signal: &mut bool,
+) -> Result<()> {
+    let channels: &mut [Channel; N] = channels.try_into()?;
+    for (channel, plane) in channels.iter_mut().zip(planes) {
+        let start = channel.filter_buffer.len();
+        channel.filter_buffer.extend(plane);
+        let tail = &mut channel.filter_buffer[start..];
+        let Some(&first) = tail.first() else {
+            continue;
         };
-        let mut dc = self.dc.unwrap_or(first);
-        let mut sum = *energy;
-        let start = self.filter_buffer.len();
-        self.filter_buffer.resize(start + samples.len(), 0.0);
-        for (out, sample) in self.filter_buffer[start..].iter_mut().zip(samples) {
-            if !sample.is_finite() {
-                bail!("non-finite audio sample");
-            }
-            let ac = sample - dc;
-            dc += alpha * ac;
-            sum += ac * ac;
-            *out = ac;
+        if !tail.iter().fold(true, |ok, x| ok & x.is_finite()) {
+            bail!("non-finite audio sample");
         }
-        *energy = sum;
-        self.dc = Some(dc);
-        Ok(())
+        let offset = *channel.offset.get_or_insert(first);
+        let mut signal = *has_signal;
+        for x in tail {
+            *x -= offset;
+            signal |= *x != 0.0;
+        }
+        *has_signal = signal;
+    }
+    Ok(())
+}
+
+/// A 5 Hz DC blocker, `ac = x - dc; dc += alpha * ac`, computed four samples
+/// at a time. `dc[n+k]` is `beta^k dc[n]` plus a weighted sum of earlier
+/// inputs, so four outputs and the next state all come from one state.
+struct DcBlocker {
+    alpha: f64,
+    power: [f64; 5],
+    columns: [[f64; 4]; 4],
+    last: [f64; 4],
+}
+
+impl DcBlocker {
+    fn new(rate: f64) -> Self {
+        let alpha = 1.0 - (-2.0 * PI * 5.0 / rate).exp();
+        let power: [f64; 5] = std::array::from_fn(|k| (1.0 - alpha).powi(k as i32));
+        Self {
+            alpha,
+            power,
+            columns: std::array::from_fn(|j| {
+                std::array::from_fn(|k| if j < k { alpha * power[k - 1 - j] } else { 0.0 })
+            }),
+            last: std::array::from_fn(|j| alpha * power[3 - j]),
+        }
+    }
+
+    fn apply(&self, samples: &mut [f64], state: &mut f64) {
+        let mut dc = *state;
+        let (blocks, tail) = samples.as_chunks_mut::<4>();
+        for x in blocks {
+            let mut low: [f64; 4] = std::array::from_fn(|k| self.power[k] * dc);
+            let mut next = self.power[4] * dc;
+            for j in 0..4 {
+                for k in 0..4 {
+                    low[k] = multiply_add(self.columns[j][k], x[j], low[k]);
+                }
+                next = multiply_add(self.last[j], x[j], next);
+            }
+            for k in 0..4 {
+                x[k] -= low[k];
+            }
+            dc = next;
+        }
+        for x in tail {
+            *x -= dc;
+            dc = multiply_add(*x, self.alpha, dc);
+        }
+        *state = dc;
     }
 }
 
 struct Workspace {
     channels: Vec<Channel>,
-    dc_alpha: f64,
-    input_energy: f64,
-    filtered_energy: f64,
+    has_signal: bool,
     spectral_energy: f64,
     tonal_energy: f64,
     chromagram: Vec<Vec<f64>>,
@@ -245,10 +304,13 @@ struct Workspace {
 struct AnalysisPlan {
     sample_rate: u32,
     downsample_factor: usize,
+    dc_blocker: DcBlocker,
+    #[cfg(test)]
     lpf: LowPassFilter,
     pairs: [f64; FIR_CENTER],
     phase_pairs: Vec<(usize, usize, f64)>,
     phase_center: usize,
+    center_tap: f64,
     chroma_transform: ChromaTransform,
 }
 
@@ -276,8 +338,9 @@ impl AnalysisPlan {
 
         // The inverse FFT can leave mirrored taps a few ulps apart.
         // Average each pair once so the effective impulse response is symmetric.
-        let pairs =
-            std::array::from_fn(|i| (lpf.coefficients[i] + lpf.coefficients[LPF_ORDER - i]) * 0.5);
+        let pairs = std::array::from_fn(|i| {
+            (lpf.coefficients[i] + lpf.coefficients[LPF_ORDER - i]) * 0.5 / lpf.gain
+        });
         let offset = |i: usize| (i % downsample_factor) * ROW_LEN + i / downsample_factor;
         let phase_pairs = if PACKED_STRIDES.contains(&downsample_factor) {
             pairs
@@ -291,9 +354,12 @@ impl AnalysisPlan {
         let plan = Arc::new(Self {
             sample_rate,
             downsample_factor,
+            dc_blocker: DcBlocker::new(sample_rate as f64 / downsample_factor as f64),
             pairs,
             phase_pairs,
             phase_center: offset(FIR_CENTER),
+            center_tap: lpf.coefficients[FIR_CENTER] / lpf.gain,
+            #[cfg(test)]
             lpf,
             chroma_transform,
         });
@@ -312,35 +378,31 @@ impl Workspace {
         f32: FromSample<S>,
     {
         let widen = |&s: &S| f64::from(f32::from_sample(s));
-        if self.channels.len() == 1 && buffer.num_planes() == 2 {
+        let signal = &mut self.has_signal;
+        let channels = &mut self.channels;
+        let planes = buffer.num_planes();
+        if channels.len() == 2 {
             let (left, right) = buffer.plane_pair(0, 1).unwrap();
-            self.channels[0].append(
-                left.iter()
-                    .zip(right)
-                    .map(|(l, r)| (widen(l) + widen(r)) * 0.5),
-                self.dc_alpha,
-                &mut self.input_energy,
-            )?;
-        } else if buffer.num_planes() > 2 {
+            let both = [left, right].map(|plane| plane.iter().map(widen));
+            append_centred(channels, both, signal)
+        } else if planes == 2 {
+            let (left, right) = buffer.plane_pair(0, 1).unwrap();
+            let mono = left
+                .iter()
+                .zip(right)
+                .map(|(l, r)| (widen(l) + widen(r)) * 0.5);
+            append_centred(channels, [mono], signal)
+        } else if planes > 2 {
             // Match the interleaved downmix's channel order and f64 summation.
             let mono = (0..buffer.frames()).map(|i| {
-                buffer
-                    .iter_planes()
-                    .map(|plane| widen(&plane[i]))
-                    .sum::<f64>()
-                    / buffer.num_planes() as f64
+                let sum: f64 = buffer.iter_planes().map(|plane| widen(&plane[i])).sum();
+                sum / planes as f64
             });
-            self.channels[0].append(mono, self.dc_alpha, &mut self.input_energy)?;
+            append_centred(channels, [mono], signal)
         } else {
-            for (channel, plane) in self.channels.iter_mut().zip(buffer.iter_planes()) {
-                channel.append(
-                    plane.iter().map(widen),
-                    self.dc_alpha,
-                    &mut self.input_energy,
-                )?;
-            }
+            let plane = buffer.iter_planes().next().unwrap();
+            append_centred(channels, [plane.iter().map(widen)], signal)
         }
-        Ok(())
     }
 
     fn append_decoded(&mut self, decoded: GenericAudioBufferRef<'_>) -> Result<()> {
@@ -370,9 +432,7 @@ impl Workspace {
                 filter_buffer: vec![0.0; LPF_ORDER / 2],
                 ..Default::default()
             }],
-            dc_alpha: 1.0 - (-2.0 * PI * 5.0 / sample_rate as f64).exp(),
-            input_energy: 0.0,
-            filtered_energy: 0.0,
+            has_signal: false,
             spectral_energy: 0.0,
             tonal_energy: 0.0,
             chromagram: Vec::new(),
@@ -414,7 +474,6 @@ pub enum Key {
     AbMajor,
     AbMinor,
     Silence,
-    Unknown,
 }
 
 impl Key {
@@ -463,7 +522,6 @@ impl Key {
             Key::GMajor | Key::GMinor => "G",
             Key::AbMajor | Key::AbMinor => "Ab",
             Key::Silence => "Silence",
-            Key::Unknown => "Unknown",
         }
     }
 
@@ -494,7 +552,6 @@ impl Key {
             | Key::GMinor
             | Key::AbMinor => KeyMode::Minor,
             Key::Silence => KeyMode::Silence,
-            Key::Unknown => KeyMode::Unknown,
         }
     }
 
@@ -502,7 +559,7 @@ impl Key {
         match self.mode() {
             KeyMode::Major => self.label().to_string(),
             KeyMode::Minor => format!("{}m", self.label()),
-            KeyMode::Silence | KeyMode::Unknown => self.label().to_string(),
+            KeyMode::Silence => self.label().to_string(),
         }
     }
 }
@@ -522,13 +579,7 @@ impl Default for KeyFinder {
 impl Channel {
     // Group input by phase so 16 adjacent output centres use contiguous reads.
     // Both layouts accumulate the same mirrored pairs, then the centre tap.
-    fn packed_fir(
-        &mut self,
-        plan: &AnalysisPlan,
-        ready: usize,
-        scratch: &mut Vec<f64>,
-        energy: &mut f64,
-    ) {
+    fn packed_fir(&mut self, plan: &AnalysisPlan, ready: usize, scratch: &mut Vec<f64>) {
         let stride = plan.downsample_factor;
         scratch.resize(stride * ROW_LEN, 0.0);
         while self.phase < ready {
@@ -545,19 +596,16 @@ impl Channel {
                     let a = &scratch[base + left..][..LANES];
                     let b = &scratch[base + right..][..LANES];
                     for lane in 0..LANES {
-                        sums[lane] += (a[lane] + b[lane]) * tap;
+                        sums[lane] = multiply_add(a[lane] + b[lane], tap, sums[lane]);
                     }
                 }
                 let center = &scratch[base + plan.phase_center..][..LANES];
                 for lane in 0..LANES {
-                    sums[lane] += center[lane] * plan.lpf.coefficients[FIR_CENTER];
+                    sums[lane] = multiply_add(center[lane], plan.center_tap, sums[lane]);
                 }
                 // Ignore padding in the final partial group.
-                for &sum in sums.iter().take(count - base) {
-                    let sample = sum / plan.lpf.gain;
-                    *energy += sample * sample;
-                    self.preprocessed_buffer.push(sample);
-                }
+                self.preprocessed_buffer
+                    .extend_from_slice(&sums[..LANES.min(count - base)]);
             }
             self.phase += count * stride;
         }
@@ -701,23 +749,11 @@ impl KeyFinder {
         let tonal_strength =
             workspace.tonal_energy / workspace.spectral_energy.max(f64::MIN_POSITIVE);
         let consistency = classifier.consistency(&workspace.chromagram, winner)?;
-        let retained = workspace.filtered_energy * workspace.plan.downsample_factor as f64
-            / workspace.input_energy.max(f64::MIN_POSITIVE);
-        // Conservative rejection of out-of-band, unpitched and tied inputs.
-        let key = if workspace.input_energy == 0.0 {
-            Key::Silence
-        } else if retained < 0.001
-            || tonal_strength < 0.2
-            || (!relative_pair && relative_margin < 0.001)
-        {
-            Key::Unknown
+        let (key, confidence) = if !workspace.has_signal {
+            (Key::Silence, 0.0)
         } else {
-            winner
-        };
-        let confidence = if key == winner {
-            similarity * (relative_margin * tonal_strength * consistency).cbrt()
-        } else {
-            0.0
+            let evidence = (relative_margin * tonal_strength * consistency).cbrt();
+            (winner, similarity * evidence)
         };
 
         Ok(KeyDetection {
@@ -744,12 +780,13 @@ impl KeyFinder {
         if !chunk.len().is_multiple_of(count) {
             bail!("incomplete audio frame");
         }
-        for (index, channel) in workspace.channels.iter_mut().enumerate() {
-            channel.append(
-                chunk.iter().skip(index).step_by(count).copied(),
-                workspace.dc_alpha,
-                &mut workspace.input_energy,
-            )?;
+        let signal = &mut workspace.has_signal;
+        let channels = &mut workspace.channels;
+        if count == 2 {
+            let both = [0, 1].map(|i| chunk.iter().skip(i).step_by(2).copied());
+            append_centred(channels, both, signal)?;
+        } else {
+            append_centred(channels, [chunk.iter().copied()], signal)?;
         }
         self.filter_and_analyse(workspace, flush_remainder)
     }
@@ -763,17 +800,12 @@ impl KeyFinder {
             // Only emit centres with full look-ahead. Preserve both the overlap
             // and the distance to the next decimated centre across calls.
             let ready = channel.filter_buffer.len().saturating_sub(LPF_ORDER);
-            let filter = &workspace.plan.lpf;
             // Packing pays off for at least four groups at common audio rates.
             let stride = workspace.plan.downsample_factor;
+            let decimated = channel.preprocessed_buffer.len();
             if PACKED_STRIDES.contains(&stride) && ready > channel.phase + (4 * LANES - 1) * stride
             {
-                channel.packed_fir(
-                    &workspace.plan,
-                    ready,
-                    &mut workspace.packed,
-                    &mut workspace.filtered_energy,
-                );
+                channel.packed_fir(&workspace.plan, ready, &mut workspace.packed);
             }
             while channel.phase + 7 * stride < ready {
                 let input = &channel.filter_buffer[channel.phase..];
@@ -782,31 +814,32 @@ impl KeyFinder {
                 let mut sums = [0.0; 8];
                 for (i, &tap) in workspace.plan.pairs.iter().enumerate() {
                     for lane in 0..8 {
-                        sums[lane] += (windows[lane][i] + windows[lane][LPF_ORDER - i]) * tap;
+                        let pair = windows[lane][i] + windows[lane][LPF_ORDER - i];
+                        sums[lane] = multiply_add(pair, tap, sums[lane]);
                     }
                 }
                 for lane in 0..8 {
-                    sums[lane] += windows[lane][FIR_CENTER] * filter.coefficients[FIR_CENTER];
+                    let center = windows[lane][FIR_CENTER];
+                    sums[lane] = multiply_add(center, workspace.plan.center_tap, sums[lane]);
                 }
-                for sum in sums {
-                    let sample = sum / filter.gain;
-                    workspace.filtered_energy += sample * sample;
-                    channel.preprocessed_buffer.push(sample);
-                }
+                channel.preprocessed_buffer.extend_from_slice(&sums);
                 channel.phase += 8 * stride;
             }
             while channel.phase < ready {
                 let window = &channel.filter_buffer[channel.phase..][..=LPF_ORDER];
                 let mut sum = 0.0;
                 for (i, &tap) in workspace.plan.pairs.iter().enumerate() {
-                    sum += (window[i] + window[LPF_ORDER - i]) * tap;
+                    sum = multiply_add(window[i] + window[LPF_ORDER - i], tap, sum);
                 }
-                sum += window[FIR_CENTER] * filter.coefficients[FIR_CENTER];
-                let sample = sum / filter.gain;
-                workspace.filtered_energy += sample * sample;
-                channel.preprocessed_buffer.push(sample);
+                sum = multiply_add(window[FIR_CENTER], workspace.plan.center_tap, sum);
+                channel.preprocessed_buffer.push(sum);
                 channel.phase += workspace.plan.downsample_factor;
             }
+            let blocker = &workspace.plan.dc_blocker;
+            blocker.apply(
+                &mut channel.preprocessed_buffer[decimated..],
+                &mut channel.dc,
+            );
             channel.phase -= ready;
             channel.filter_buffer.drain(..ready);
         }
@@ -931,7 +964,7 @@ fn are_relative_keys(a: Key, b: Key) -> bool {
             GMinor => (7, true),
             AbMajor => (8, false),
             AbMinor => (8, true),
-            Silence | Unknown => return None,
+            Silence => return None,
         })
     }
     match (pitch_class(a), pitch_class(b)) {
@@ -982,23 +1015,43 @@ fn spectral_stats(magnitudes: &[f64], start: usize, end: usize) -> SpectralStats
         return SpectralStats::default();
     }
     let mut energy = 0.0;
-    let mut total = magnitudes[..start].iter().map(|x| x * x).sum::<f64>();
-    let mut peak = 0;
-    let mut log_sum = 0.0;
     let mut maximum = 0.0_f64;
-    for (i, &magnitude) in band.iter().enumerate() {
-        let power = magnitude * magnitude;
-        energy += power;
-        log_sum += power.max(f64::MIN_POSITIVE).ln();
-        total += power;
-        if magnitude.total_cmp(&maximum).is_ge() {
-            maximum = magnitude;
-            peak = i;
+    let mut log_sum = 0.0;
+    // A sum of logs is the log of a product. Multiply mantissas in [1, 2) and
+    // add exponents separately, taking one logarithm per lane and block. A
+    // block is short enough that the product cannot overflow.
+    for block in band.chunks(LANES * 512) {
+        let mut energies = [0.0; LANES];
+        let mut maxima = [0.0_f64; LANES];
+        let mut mantissas = [1.0; LANES];
+        let mut exponents = [0_i64; LANES];
+        let mut add = |lane: usize, magnitude: f64| {
+            let power = magnitude * magnitude;
+            energies[lane] += power;
+            maxima[lane] = maxima[lane].max(magnitude);
+            let bits = power.max(f64::MIN_POSITIVE).to_bits();
+            exponents[lane] += (bits >> 52) as i64 - 1023;
+            mantissas[lane] *= f64::from_bits(bits & ((1 << 52) - 1) | 1.0_f64.to_bits());
+        };
+        let (groups, tail) = block.as_chunks::<LANES>();
+        for group in groups {
+            for (lane, &magnitude) in group.iter().enumerate() {
+                add(lane, magnitude);
+            }
+        }
+        for (lane, &magnitude) in tail.iter().enumerate() {
+            add(lane, magnitude);
+        }
+        for lane in 0..LANES {
+            energy += energies[lane];
+            maximum = maximum.max(maxima[lane]);
+            log_sum += exponents[lane] as f64 * std::f64::consts::LN_2 + mantissas[lane].ln();
         }
     }
-    for x in &magnitudes[end..] {
-        total += x * x;
-    }
+    // The last maximum wins ties.
+    let peak = band.iter().rposition(|&x| x == maximum).unwrap_or(0);
+    let outside = magnitudes[..start].iter().chain(&magnitudes[end..]);
+    let total = energy + outside.map(|x| x * x).sum::<f64>();
     SpectralStats {
         energy,
         total,
@@ -1246,13 +1299,19 @@ impl ChromaTransform {
             if kernel.is_empty() {
                 continue;
             }
-            let mut sum = 0.0;
-            for (j, coefficient) in kernel.iter().enumerate() {
-                let idx = offset + j;
-                if idx >= magnitudes.len() {
-                    break;
+            let bins = magnitudes.get(offset..).unwrap_or_default();
+            let length = kernel.len().min(bins.len());
+            let (bins, bins_tail) = bins[..length].as_chunks::<8>();
+            let (taps, taps_tail) = kernel[..length].as_chunks::<8>();
+            let mut sums = [0.0; 8];
+            for (x, k) in bins.iter().zip(taps) {
+                for lane in 0..8 {
+                    sums[lane] = multiply_add(x[lane], k[lane], sums[lane]);
                 }
-                sum += magnitudes[idx] * coefficient;
+            }
+            let mut sum: f64 = sums.iter().sum();
+            for (&x, &k) in bins_tail.iter().zip(taps_tail) {
+                sum = multiply_add(x, k, sum);
             }
             *chroma_band = sum;
         }

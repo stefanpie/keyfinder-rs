@@ -210,7 +210,7 @@ fn detects_minor_progressions_in_all_keys_with_drums_and_noise() {
 }
 
 #[test]
-fn rejects_unpitched_or_insufficient_evidence() {
+fn reports_silence_only_for_constant_audio() {
     let finder = KeyFinder::new();
     for constant in [0.0, 0.4] {
         let result = finder
@@ -219,25 +219,11 @@ fn rejects_unpitched_or_insufficient_evidence() {
         assert_eq!(result.key, Key::Silence);
         assert_eq!(result.confidence, 0.0);
     }
-    for hz in [440.0, 3970.0, 0.0] {
-        let samples: Vec<_> = (0..88200)
-            .map(|i| {
-                if hz == 0.0 {
-                    deterministic_noise(i)
-                } else {
-                    (2.0 * PI * hz * i as f64 / 44100.0).cos()
-                }
-            })
-            .collect();
-        let result = finder.detect_samples(&samples, 44100).unwrap();
-        assert_eq!(
-            result.key,
-            Key::Unknown,
-            "{hz} Hz, strength {}",
-            result.tonal_strength
-        );
-        assert_eq!(result.confidence, 0.0);
-    }
+    // Weak evidence still gets a key, reflected only in the confidence.
+    let noise: Vec<_> = (0..88200).map(deterministic_noise).collect();
+    let result = finder.detect_samples(&noise, 44100).unwrap();
+    assert_ne!(result.key, Key::Silence);
+    assert_eq!(result.key, result.scores[0].0);
 }
 
 #[test]

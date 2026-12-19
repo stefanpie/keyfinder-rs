@@ -1,4 +1,4 @@
-use approx::assert_abs_diff_eq;
+use approx::{assert_abs_diff_eq, assert_relative_eq};
 
 use super::*;
 
@@ -225,19 +225,15 @@ fn streaming_matches_whole_recording_fir_and_decimation() {
             .map(|i| 0.2 + sine_wave(i, 440.0, rate))
             .collect();
         let reference = Workspace::new(rate).unwrap();
-        let mut dc = input[0];
-        let ac: Vec<_> = input
-            .iter()
-            .map(|x| {
-                let y = x - dc;
-                dc += reference.dc_alpha * y;
-                y
-            })
-            .collect();
-        let expected = downsample(
-            &reference.plan.lpf.apply(&ac),
-            reference.plan.downsample_factor,
-        );
+        let centred: Vec<_> = input.iter().map(|x| x - input[0]).collect();
+        let stride = reference.plan.downsample_factor;
+        let mut expected = downsample(&reference.plan.lpf.apply(&centred), stride);
+        // The DC blocker runs on the decimated signal, one sample at a time here.
+        let mut dc = 0.0;
+        for x in &mut expected {
+            *x -= dc;
+            dc += reference.plan.dc_blocker.alpha * *x;
+        }
         for size in [1, 79, 512, 4096, 8192, input.len()] {
             let mut w = Workspace::new(rate).unwrap();
             for chunk in input.chunks(size) {
@@ -246,7 +242,7 @@ fn streaming_matches_whole_recording_fir_and_decimation() {
             finder.progressive_chromagram(&mut w, &[], true).unwrap();
             assert_eq!(w.channels[0].preprocessed_buffer.len(), expected.len());
             for (actual, target) in w.channels[0].preprocessed_buffer.iter().zip(&expected) {
-                assert_abs_diff_eq!(actual, target, epsilon = 1e-14);
+                assert_abs_diff_eq!(actual, target, epsilon = 1e-12);
             }
         }
     }
@@ -313,22 +309,22 @@ fn planar_input_matches_interleaved_conversion_across_packets() {
         let mut direct = Workspace::new(44100).unwrap();
         direct.channels.resize(count, direct.channels[0].clone());
         let mut reference = direct.channels.clone();
-        let mut energy = 0.0;
+        let mut signal = false;
         let mut samples = Vec::new();
         crate::audio::convert_samples(&interleaved, if count == 1 { 2 } else { 1 }, &mut samples);
         for _ in 0..2 {
             direct.append_decoded(decoded.clone()).unwrap();
             for (index, channel) in reference.iter_mut().enumerate() {
-                channel
-                    .append(
-                        samples.iter().skip(index).step_by(count).copied(),
-                        direct.dc_alpha,
-                        &mut energy,
-                    )
-                    .unwrap();
+                let own: Vec<_> = samples.iter().skip(index).step_by(count).copied().collect();
+                append_centred(
+                    std::slice::from_mut(channel),
+                    [own.iter().copied()],
+                    &mut signal,
+                )
+                .unwrap();
                 assert_eq!(direct.channels[index].filter_buffer, channel.filter_buffer);
             }
-            assert_eq!(direct.input_energy.to_bits(), energy.to_bits());
+            assert_eq!(direct.has_signal, signal);
         }
     }
 }
@@ -349,19 +345,18 @@ fn planar_surround_downmix_preserves_all_channels() {
         .append_decoded(GenericAudioBufferRef::F32(&buffer))
         .unwrap();
     let mut reference = Channel::default();
-    let mut energy = 0.0;
-    reference
-        .append(
-            (0..7).map(|i| i as f64 / 48.0),
-            workspace.dc_alpha,
-            &mut energy,
-        )
-        .unwrap();
+    let mut signal = false;
+    append_centred(
+        std::slice::from_mut(&mut reference),
+        [(0..7).map(|i| i as f64 / 48.0)],
+        &mut signal,
+    )
+    .unwrap();
     assert_eq!(
         &workspace.channels[0].filter_buffer[LPF_ORDER / 2..],
         reference.filter_buffer
     );
-    assert_eq!(workspace.input_energy.to_bits(), energy.to_bits());
+    assert_eq!(workspace.has_signal, signal);
 }
 
 #[test]
@@ -395,14 +390,17 @@ fn spectral_stats_match_separate_reductions_and_last_peak() {
     let band = &magnitudes[start..end];
     let stats = spectral_stats(&magnitudes, start, end);
     assert_eq!(stats.peak, band.len() - 1);
-    assert_eq!(stats.total, magnitudes.iter().map(|x| x * x).sum::<f64>());
-    assert_eq!(stats.energy, band.iter().map(|x| x * x).sum::<f64>());
-    assert_eq!(
-        stats.log_sum,
-        band.iter()
-            .map(|x| (x * x).max(f64::MIN_POSITIVE).ln())
-            .sum::<f64>()
-    );
+    // Lane summation and batched logarithms differ only by rounding.
+    let power = |x: &f64| x * x;
+    let total: f64 = magnitudes.iter().map(power).sum();
+    let energy: f64 = band.iter().map(power).sum();
+    let log_sum: f64 = band
+        .iter()
+        .map(|x| (x * x).max(f64::MIN_POSITIVE).ln())
+        .sum();
+    assert_relative_eq!(stats.total, total, max_relative = 1e-12);
+    assert_relative_eq!(stats.energy, energy, max_relative = 1e-12);
+    assert_relative_eq!(stats.log_sum, log_sum, max_relative = 1e-12);
     magnitudes[start..end].fill(0.0);
     let silent = spectral_stats(&magnitudes, start, end);
     assert_eq!((silent.energy, silent.total), (0.0, 0.0));
@@ -436,11 +434,11 @@ fn packed_layout_matches_reference_at_tile_edges() {
                     .unwrap();
             }
             finder.progressive_chromagram(&mut w, &[], true).unwrap();
-            assert_eq!(expected, &w.channels[0].preprocessed_buffer);
-            assert_eq!(
-                scalar.filtered_energy.to_bits(),
-                w.filtered_energy.to_bits()
-            );
+            let actual = &w.channels[0].preprocessed_buffer;
+            assert_eq!(expected.len(), actual.len());
+            for (a, b) in expected.iter().zip(actual) {
+                assert_abs_diff_eq!(a, b, epsilon = 1e-12);
+            }
         }
     }
 }
